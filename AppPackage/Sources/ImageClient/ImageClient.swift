@@ -8,6 +8,7 @@ import Foundation
 import ImageIO
 public import Photos
 public import SwiftUI
+import Synchronization
 
 public struct ImageClient: Sendable {
     public struct ImageAsset: Sendable {
@@ -83,7 +84,7 @@ extension ImageClient {
         pageURL: URL? = nil,
         onProgress: (@MainActor @Sendable (Double) -> Void)? = nil
     ) async -> ImageAsset? {
-        if let cached = await Self.cachedReaderImageAsset(for: url) {
+        if let cached = Self.cachedReaderImageAsset(for: url) {
             return cached
         }
         do {
@@ -94,7 +95,7 @@ extension ImageClient {
             guard let decoded = data.decodedImage else { return nil }
             let image = data.isAnimatedImageData ? decoded : (decoded.preparingForDisplay() ?? decoded)
             let asset = ImageAsset(image: image, data: data)
-            await Self.rememberReaderImageAsset(asset, for: url)
+            Self.rememberReaderImageAsset(asset, for: url)
             return asset
         } catch {
             // This optional reader API intentionally maps fetch or decode failure to no image asset.
@@ -225,46 +226,78 @@ extension ImageClient {
     /// Returns the decoded reader image retained for this app session. The
     /// SwiftUI reader page cell is recreated when it is recycled, so without
     /// this it would re-read and re-decode a page that had already been shown.
-    @MainActor
     public static func cachedReaderImageAsset(for url: URL) -> ImageAsset? {
         ReaderImageAssetMemoryCache.shared.value(for: url)
     }
 
-    @MainActor
     private static func rememberReaderImageAsset(_ asset: ImageAsset, for url: URL) {
         ReaderImageAssetMemoryCache.shared.store(asset, for: url)
     }
 }
 
-private final class ReaderImageAssetBox: NSObject {
-    let asset: ImageClient.ImageAsset
-
-    init(_ asset: ImageClient.ImageAsset) {
-        self.asset = asset
+private final class ReaderImageAssetMemoryCache: Sendable {
+    private struct Entry: Sendable {
+        let asset: ImageClient.ImageAsset
+        let cost: Int
     }
-}
 
-@MainActor
-private final class ReaderImageAssetMemoryCache {
+    private struct State: Sendable {
+        var entries: [String: Entry] = [:]
+        var order: [String] = []
+        var totalCost = 0
+    }
+
     static let shared = ReaderImageAssetMemoryCache()
 
-    private let cache = NSCache<NSString, ReaderImageAssetBox>()
-
-    private init() {
-        cache.totalCostLimit = Int(ProcessInfo.processInfo.physicalMemory / 8)
-        cache.countLimit = 80
-    }
+    private let state = Mutex(State())
+    private let costLimit = Int(min(ProcessInfo.processInfo.physicalMemory / 12, 384 * 1024 * 1024))
+    private let countLimit = 40
 
     func value(for url: URL) -> ImageClient.ImageAsset? {
-        cache.object(forKey: key(for: url) as NSString)?.asset
+        state.withLock { state in
+            let key = key(for: url)
+            guard let entry = state.entries[key] else { return nil }
+            moveToMostRecent(key, in: &state)
+            return entry.asset
+        }
     }
 
     func store(_ asset: ImageClient.ImageAsset, for url: URL) {
-        cache.setObject(
-            ReaderImageAssetBox(asset),
-            forKey: key(for: url) as NSString,
-            cost: max(asset.data.count, 1)
-        )
+        state.withLock { state in
+            let key = key(for: url)
+            if let previous = state.entries.removeValue(forKey: key) {
+                state.totalCost -= previous.cost
+                state.order.removeAll { $0 == key }
+            }
+            let entry = Entry(asset: asset, cost: cost(of: asset))
+            state.entries[key] = entry
+            state.order.append(key)
+            state.totalCost += entry.cost
+            trimToLimits(&state)
+        }
+    }
+
+    private func moveToMostRecent(_ key: String, in state: inout State) {
+        guard let index = state.order.firstIndex(of: key) else { return }
+        _ = state.order.remove(at: index)
+        state.order.append(key)
+    }
+
+    private func trimToLimits(_ state: inout State) {
+        while state.totalCost > costLimit || state.order.count > countLimit {
+            guard !state.order.isEmpty else { return }
+            let key = state.order.removeFirst()
+            if let entry = state.entries.removeValue(forKey: key) {
+                state.totalCost -= entry.cost
+            }
+        }
+    }
+
+    private func cost(of asset: ImageClient.ImageAsset) -> Int {
+        let width = asset.image.size.width * asset.image.scale
+        let height = asset.image.size.height * asset.image.scale
+        let bitmapBytes = Int(max(width * height, 1)) * 4
+        return max(bitmapBytes + asset.data.count, 1)
     }
 
     private func key(for url: URL) -> String {

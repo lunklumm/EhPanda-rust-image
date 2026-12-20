@@ -214,7 +214,6 @@ struct ImageClientTests {
     }
 
     @Test
-    @MainActor
     func readerImageAssetReusesDecodedCacheAcrossKeystampChange() async throws {
         let (cache, rootURL) = makeIsolatedDataCache()
         defer { removeTemporaryItem(at: rootURL) }

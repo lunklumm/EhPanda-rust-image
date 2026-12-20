@@ -396,7 +396,6 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
     @Dependency(\.imageClient) private var imageClient
     @State private var loaded: LoadedReaderImage?
 
-    @MainActor
     init(
         url: URL?,
         pageURL: URL?,
