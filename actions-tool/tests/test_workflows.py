@@ -1,0 +1,1888 @@
+"""The release workflows' shape: the steps a release relies on stay in place (Phase 20 D-03, D-19; REL-18-01),
+the AltStore PAL upload and submission (20-04, amended 2026-11-21, 2026-11-25 and 2026-11-26: marketplace-upload.yml,
+called by deploy.yml after each release with `submit` on, or started by hand; D-07, D-21, D-26) and publish-pal.yml
+(20-05, amended 2026-11-21 and 2026-11-30: dispatched with the version, its ProcessADP job reads the ADP ID in
+app-marketplace; D-07, D-19, D-21, D-26).
+
+YAML is read through Ruby's standard library (`ruby -ryaml -rjson`), because PyYAML is not installed on the
+machines that run these tests. YAML 1.1 reads the `on:` key as `true`; only the PAL tests read triggers.
+"""
+
+import ast
+import json
+import os
+import pathlib
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+RUBY = shutil.which("ruby")
+
+# Tag and release operations no workflow may run (D-03, D-27): the only tags are the ones `softprops/action-gh-release`
+# creates from `tag_name`, on the commit the run built (`target_commitish: ${{ github.sha }}`), and no step creates,
+# moves, deletes or force-pushes a tag. There is no exception.
+FORBIDDEN = [
+    r"\bgit\s+tag\b",
+    r"\bgit\s+push\b[^\n]*--tags\b",
+    r"\bgit\s+push\b[^\n]*refs/tags",
+    r"\bgit\s+push\b[^\n]*--delete\b",
+    r"\bgh\s+release\s+(delete|create|edit)\b",
+    r"\bgh\s+api\b[^\n]*refs/tags",
+]
+
+
+# Phase 19's screenshot check is OFF in the release workflows since 3.0 (owner decision 2026-11-11, extended to later
+# releases on 2026-11-30 until the owner restores it): neither deploy.yml, nor marketplace-upload.yml (its AltStore
+# PAL upload), nor deploy-beta.yml calls snapshot-gate.yml or reads the `aggregate` check.
+# The workflow and actions-tool/require-snapshot-gate.sh stay in the repository (pull requests and manual dispatch
+# still use them).
+GATE_CHECK = "aggregate"
+GATE_SCRIPT = "./actions-tool/require-snapshot-gate.sh"
+RELEASE_WORKFLOWS = ("deploy.yml", "marketplace-upload.yml", "deploy-beta.yml")
+GATE_MENTIONS = ("snapshot-gate.yml", "require-snapshot-gate", "REQUIRE_SNAPSHOT_GATE", "SNAPSHOT_GATE_CHECK",
+                 "Require the screenshot check")
+# The one job a release job waits for: deploy.yml's announcements and AltStore PAL job both run after the release
+# (owner decision, 2026-11-21) and neither waits for the other, so a failed post cannot strand the PAL upload. The PAL
+# job is the one job that calls another workflow: the upload in marketplace-upload.yml (owner decision, 2026-11-25).
+RELEASE_NEEDS = {("deploy.yml", "Announce"): "Deploy", ("deploy.yml", "AltStorePAL"): "Deploy"}
+RELEASE_USES = {("deploy.yml", "AltStorePAL"): "./.github/workflows/marketplace-upload.yml"}
+
+
+def load(path):
+    result = subprocess.run([RUBY, "-ryaml", "-rjson", "-e", "puts JSON.dump(YAML.load_file(ARGV[0]))", str(path)],
+                            capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
+def steps(workflow):
+    """The steps of every job of `workflow`, or of one job when given a job."""
+    if "jobs" not in workflow:
+        return workflow.get("steps", [])
+    return [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+
+
+def step_named(workflow, name):
+    found = [step for step in steps(workflow) if step.get("name") == name]
+    if len(found) != 1:
+        raise AssertionError(f"expected one step named {name!r}, found {len(found)}")
+    return found[0]
+
+
+def step_index(workflow, name):
+    names = [step.get("name") for step in steps(workflow)]
+    return names.index(name)
+
+
+def code(run):
+    """The shell lines of a step's `run`, without comment lines, so a comment naming a file is not a use."""
+    return "\n".join(line for line in run.splitlines() if not line.strip().startswith("#"))
+
+
+def expand(text, env):
+    """`text` with the workflow-level `env` values put in for `$NAME`, `${NAME}` and `${{ env.NAME }}`."""
+    text = re.sub(r"\$\{\{\s*env\.(\w+)\s*\}\}", lambda m: env.get(m.group(1), m.group(0)), text)
+    text = re.sub(r"\$\{(\w+)(?:[#%][^}]*)?\}", lambda m: env.get(m.group(1), m.group(0)), text)
+    return re.sub(r"\$(\w+)", lambda m: env.get(m.group(1), m.group(0)), text)
+
+
+def prose(text):
+    """`text` as one line: each line without its leading spaces and `#` comment marker, joined by single spaces, so a
+    phrase wrapped across comment lines is still found."""
+    return " ".join(re.sub(r"^\s*#?\s*", "", line) for line in text.splitlines())
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class DeployWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.deploy = load(WORKFLOWS / "deploy.yml")
+        cls.release = cls.deploy["jobs"]["Deploy"]
+        cls.announce = cls.deploy["jobs"]["Announce"]
+        cls.env = cls.deploy.get("env", {})
+
+    def run_text(self, name):
+        return expand(code(step_named(self.release, name).get("run", "")), self.env)
+
+    def test_the_build_number_is_checked_before_the_build(self):
+        self.assertLess(step_index(self.release, "Check build number"), step_index(self.release, "Xcode archive"))
+
+    def test_it_is_only_ever_started_by_hand(self):
+        # Owner decision: merging a pull request or pushing to main never releases; the release
+        # is started by hand on main. Owner decision: nothing is typed in; everything comes from the notes file.
+        triggers = self.deploy.get("on", self.deploy.get("true"))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        self.assertFalse(triggers["workflow_dispatch"])
+        text = code((WORKFLOWS / "deploy.yml").read_text(encoding="utf-8"))
+        for word in ("push", "pull_request", "schedule", "release", "workflow_run"):
+            with self.subTest(trigger=word):
+                self.assertNotRegex(text, rf"(?m)^\s*{word}:")
+        for word in ("pull_request", "github.event.", "inputs."):
+            with self.subTest(word=word):
+                self.assertNotIn(word, text)
+        # The only trigger is the dispatch, so no job carries a condition on the event.
+        for name, job in self.deploy["jobs"].items():
+            with self.subTest(job=name):
+                self.assertNotIn("if", job)
+
+    def test_a_release_dispatched_off_main_fails_before_it_builds_anything(self):
+        guard = step_named(self.release, "Refuse to run off main")
+        self.assertEqual(step_index(self.release, "Refuse to run off main"), 0)
+        self.assertEqual(guard["env"], {"REF_TYPE": "${{ github.ref_type }}", "REF_NAME": "${{ github.ref_name }}"})
+        run = guard["run"]
+        self.assertIn('"$REF_TYPE" != "branch"', run)
+        self.assertIn('"$REF_NAME" != "main"', run)
+        self.assertEqual(run.count("::error::"), 2)
+        self.assertEqual(run.count("exit 1"), 2)
+
+    def test_the_release_is_named_by_the_notes_files_title(self):
+        self.assertIn('title="$(python3 "./actions-tool/release_notes.py" title "$notes_path")"', self.run_text("Retrieve data"))
+        self.assertIn('echo "title=$title"', self.run_text("Retrieve data"))
+        release = step_named(self.release, "Release to GitHub")
+        self.assertEqual(release["with"]["name"], "${{ steps.retrieve-data.outputs.title }}")
+        validate = step_named(self.release, "Validate data")
+        self.assertEqual(validate["env"]["RELEASE_TITLE"], "${{ steps.retrieve-data.outputs.title }}")
+        self.assertIn('[[ ! -z "$RELEASE_TITLE" ]] || exit 1', validate["run"])
+
+    def test_the_sources_are_pushed_to_main_with_the_deploy_key(self):
+        # Main's rule lets only deploy keys past, and GitHub refuses GitHub Actions on that list, so the checkout
+        # carries the repository's deploy key and the source commit is pushed with it.
+        checkout = step_named(self.release, "Checkout")
+        self.assertEqual(checkout["with"], {"ssh-key": "${{ secrets.DEPLOY_KEY }}"})
+        self.assertIn("git push origin HEAD", [line.strip() for line in
+                                               self.run_text("Commit update AltStore.json and SideStore.json").splitlines()])
+
+    # D-27: the release's tag is created once, on the commit this run built (the IPA's commit, which the AltStore PAL
+    # build shares), and never moved; the source update commit made afterwards is not tagged.
+    def test_the_release_is_tagged_once_on_the_built_commit(self):
+        self.assertEqual(self.env["RELEASE_TAG_SCRIPT_PATH"], "./actions-tool/release-tag.sh")
+        names = [step.get("name") for step in self.release["steps"]]
+        for earlier, later in (("Check release notes", "Check the release tag"),
+                               ("Check the release tag", "Xcode archive"),
+                               ("Release to GitHub", "Check the release tag on the built commit"),
+                               ("Check the release tag on the built commit", "Update AltStore.json and SideStore.json")):
+            with self.subTest(earlier=earlier, later=later):
+                self.assertLess(names.index(earlier), names.index(later))
+        self.assertEqual(step_named(self.release, "Check release notes")["run"],
+                         'python3 "$RELEASE_NOTES_TOOL_PATH" check')
+
+        check = step_named(self.release, "Check the release tag")
+        self.assertEqual(check["id"], "release-tag")
+        run = code(check["run"])
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("MARKETING_VERSION = [0-9]+\\.[0-9]+\\.[0-9]+;", run)
+        self.assertIn("EhPanda.xcodeproj/project.pbxproj", run)
+        self.assertIn("::error::", run)
+        self.assertIn('bash "$RELEASE_TAG_SCRIPT_PATH" release "$version" "$GITHUB_SHA"', run)
+        self.assertIn('echo "version=$version"', run)
+        self.assertIn('"$GITHUB_OUTPUT"', run)
+
+        validate = step_named(self.release, "Validate data")
+        self.assertEqual(validate["env"]["RELEASE_TAG_VERSION"], "${{ steps.release-tag.outputs.version }}")
+        self.assertRegex(validate["run"], r'\[\[ "\$RELEASE_VERSION" == "\$RELEASE_TAG_VERSION" \]\] \|\| \{[^\n]*::error::[^\n]*exit 1')
+
+        release = step_named(self.release, "Release to GitHub")
+        self.assertEqual(release["with"]["tag_name"], "${{ steps.retrieve-data.outputs.version }}")
+        self.assertEqual(release["with"]["target_commitish"], "${{ github.sha }}")
+        self.assertIs(release["with"]["prerelease"], False)
+        self.assertEqual(release["with"]["make_latest"], "true")
+
+        verify = step_named(self.release, "Check the release tag on the built commit")
+        self.assertEqual(verify["env"], {"RELEASE_VERSION": "${{ steps.retrieve-data.outputs.version }}"})
+        self.assertIn('bash "$RELEASE_TAG_SCRIPT_PATH" verify "$RELEASE_VERSION" "$GITHUB_SHA"', code(verify["run"]))
+
+        commit = step_named(self.release, "Commit update AltStore.json and SideStore.json")
+        self.assertNotIn("env", commit)
+        self.assertEqual([line.strip() for line in code(commit["run"]).splitlines()],
+                         ["set -euo pipefail", 'git add "$ALTSTORE_JSON_PATH" "$SIDESTORE_JSON_PATH"',
+                          'git commit -m "Update AltStore.json and SideStore.json"', "git push origin HEAD"])
+        text = (WORKFLOWS / "deploy.yml").read_text(encoding="utf-8")
+        for gone in ("git tag", "git push -f", "--force", "refs/tags", "ls-remote"):
+            with self.subTest(gone=gone):
+                self.assertNotIn(gone, code(commit["run"]))
+        self.assertRegex(prose(text), r"tagged once on the commit this run built and never moved")
+        self.assertRegex(prose(text), r"names the commit it was built from, and the source update commit is not tagged")
+
+    def test_no_comment_says_the_tag_is_moved(self):
+        text = (WORKFLOWS / "deploy.yml").read_text(encoding="utf-8")
+        for phrase in ("moved onto the source update commit", "belongs on the source update commit",
+                       "The tag is created on main's HEAD."):
+            with self.subTest(phrase=phrase):
+                self.assertNotIn(phrase, prose(text))
+
+    def test_discord_is_posted_with_wait_and_the_message_id_is_logged(self):
+        # So a later post can edit the message. The URL gets `wait=true` whether or not the secret has a query.
+        run = code(step_named(self.announce, "Post release notes")["run"])
+        self.assertIn("*\\?*", run)
+        self.assertIn('&wait=true', run)
+        self.assertIn('?wait=true', run)
+        self.assertIn("jq -r .id", run)
+        self.assertIn('echo "Discord message id: $', run)
+        self.assertIn("--fail-with-body", run[run.index("discord_payload="):])
+        curl = run[run.index("curl", run.index("discord_payload=")):]
+        self.assertNotIn('"$DISCORD_WEBHOOK"', curl)
+        self.assertEqual(curl.count("DISCORD_WEBHOOK"), 0)
+        for line in run.splitlines():
+            if "echo" in line:
+                self.assertNotIn("WEBHOOK", line)
+                self.assertNotIn("discord_url", line)
+
+    def test_the_screenshot_gate_is_off_for_3_0(self):
+        # Owner decision: the release no longer waits for, or reads, the screenshot check.
+        self.assertEqual(list(self.deploy["jobs"]), ["Deploy", "Announce", "AltStorePAL"])
+        job = self.release
+        self.assertNotIn("needs", job)
+        self.assertNotIn("uses", job)
+        self.assertEqual([step.get("name") for step in job["steps"]][:2], ["Refuse to run off main", "Checkout"])
+        self.assertNotIn("Require the screenshot check", [step.get("name") for step in job["steps"]])
+        for name in ("SNAPSHOT_GATE_CHECK", "REQUIRE_SNAPSHOT_GATE_SCRIPT_PATH"):
+            self.assertNotIn(name, self.env)
+        # Only what the release itself needs.
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        self.assertLess(step_index(self.release, "Check build number"), step_index(self.release, "Check release notes"))
+
+    def test_the_build_number_check_reads_mains_classic_side_sources(self):
+        run = self.run_text("Check build number")
+        self.assertIn("actions-tool/check-build-number.sh", run)
+        self.assertRegex(run, r"git fetch --no-tags --depth 1 origin main")
+        self.assertIn("FETCH_HEAD", run)
+        for source in ("AltStore.json", "SideStore.json", "AltStoreBeta.json"):
+            with self.subTest(source):
+                self.assertIn(f"./{source}", run)
+        self.assertIn("CURRENT_PROJECT_VERSION", run)
+
+    def test_the_build_number_check_ignores_the_pal_source(self):
+        # The PAL build is versioned by App Store Connect's own rules and checked in its own job.
+        self.assertNotIn("AltStorePAL", self.run_text("Check build number"))
+
+    def test_the_release_posts_end_with_the_release_url(self):
+        # Owner decision: Telegram and Discord end with the GitHub release link. A release whose notes
+        # carry another link (3.0.0 ends with https://ehpanda.app, owner decision) carries it in its notes file.
+        self.assertNotIn("WEBSITE_URL", self.env)
+        step = step_named(self.announce, "Post release notes")
+        self.assertEqual(step["env"]["RELEASE_URL"], "${{ needs.Deploy.outputs.release_url }}")
+        self.assertEqual(self.release["outputs"]["release_url"], "${{ steps.release.outputs.url }}")
+        run = code(step["run"])
+        self.assertIn('telegram "$RELEASE_NOTES_PATH" "$RELEASE_URL"', run)
+        self.assertIn('discord "$RELEASE_NOTES_PATH" "$RELEASE_URL"', run)
+
+    def test_a_failed_post_cannot_stop_the_pal_upload(self):
+        # The posts are the last thing a release does and nothing depends on them. In the release job a failed post
+        # fails `Deploy`, which skips the PAL upload, and a rerun of `Deploy` cannot recover it because the published
+        # build number is refused. So the posts live in their own job, and the PAL job waits for the release only.
+        for name, job in self.deploy["jobs"].items():
+            if name != "Announce":
+                with self.subTest(job=name):
+                    self.assertNotIn("Post release notes", [step.get("name") for step in job.get("steps", [])])
+                    text = json.dumps(job)
+                    for word in ("TELEGRAM", "DISCORD", "telegram", "discord"):
+                        self.assertNotIn(word, text)
+        self.assertEqual(self.announce["needs"], "Deploy")
+        self.assertEqual(self.deploy["jobs"]["AltStorePAL"]["needs"], "Deploy")
+        self.assertEqual(self.announce["permissions"], {"contents": "read"})
+        self.assertEqual([step.get("name") for step in self.announce["steps"]], ["Checkout", "Post release notes"])
+        self.assertIs(step_named(self.announce, "Checkout")["with"]["persist-credentials"], False)
+        # Each job a post reads is named by `needs`, and every value it reads from the release comes from the outputs.
+        step = step_named(self.announce, "Post release notes")
+        self.assertEqual(step["env"]["RELEASE_NOTES_PATH"], "${{ needs.Deploy.outputs.notes_path }}")
+        self.assertEqual(self.release["outputs"], {"notes_path": "${{ steps.retrieve-data.outputs.notes_path }}",
+                                                   "release_url": "${{ steps.release.outputs.url }}"})
+        self.assertNotIn("steps.", json.dumps(step))
+        # The secrets of the posts reach no other job.
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", json.dumps(self.announce))),
+                         {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "DISCORD_WEBHOOK"})
+        # The order of the posts is unchanged: Telegram first, then Discord.
+        run = step["run"]
+        self.assertLess(run.index("api.telegram.org"), run.index("discord_url"))
+
+    def test_the_release_notes_are_checked(self):
+        self.assertIn("actions-tool/release_notes.py\" check", self.run_text("Check release notes"))
+        self.assertIn("release_notes.py\" check", self.run_text("Retrieve data"))
+
+    def test_the_sources_point_at_the_releases_own_assets(self):
+        update = step_named(self.release, "Update AltStore.json and SideStore.json")
+        self.assertEqual(update["env"]["RELEASE_ASSETS"], "${{ steps.release.outputs.assets }}")
+        run = expand(update["run"], self.env)
+        self.assertIn(".browser_download_url", run)
+        self.assertIn('curl -sSfIL -o /dev/null "$download_url"', update["run"])
+
+    def test_the_sources_list_the_permissions_of_the_ipa(self):
+        # AltStore refuses an install whose IPA asks for permissions the source does not list: both lists come from
+        # the build (usage descriptions replace the old ones in the filter; entitlements are read from the app).
+        update = step_named(self.release, "Update AltStore.json and SideStore.json")
+        run = expand(update["run"], self.env)
+        self.assertIn('entitlements="$(bash "./actions-tool/ipa-entitlements.sh" "/tmp/action-builds/Payload/EhPanda.app")"', run)
+        self.assertIn('--argjson entitlements "$entitlements"', run)
+        self.assertIn('--argjson privacy "$RELEASE_PRIVACY"', run)
+        # The one call serves both sources.
+        self.assertEqual(run.count("--argjson entitlements"), 1)
+        self.assertIn("add_version", run)
+
+    def test_the_sources_keep_their_history(self):
+        update = step_named(self.release, "Update AltStore.json and SideStore.json")
+        run = expand(update["run"], self.env)
+        self.assertIn("--argjson releaseVersions null", run)
+        self.assertIn('-f "./actions-tool/altstore-add-version.jq"', run)
+        self.assertIn("(.apps[0].versions | length) >= 1", run)
+
+    def test_the_release_step_is_the_only_tag_maker(self):
+        release = step_named(self.release, "Release to GitHub")
+        self.assertTrue(release["uses"].startswith("softprops/action-gh-release@"))
+        self.assertEqual(release["id"], "release")
+        self.assertEqual(release["with"]["tag_name"], "${{ steps.retrieve-data.outputs.version }}")
+        self.assertEqual(release["with"]["target_commitish"], "${{ github.sha }}")
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class BetaWorkflowTests(unittest.TestCase):
+    def test_the_beta_still_checks_its_build_number_before_the_build(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        self.assertLess(step_index(beta, "Check build number"), step_index(beta, "Xcode archive"))
+        self.assertEqual(beta["jobs"]["Deploy"]["permissions"], {"contents": "write"})
+        run = expand(step_named(beta, "Check build number")["run"], beta.get("env", {}))
+        self.assertIn("actions-tool/check-build-number.sh", run)
+        # The beta's own source is the checkout's ./AltStoreBeta.json, next to main's AltStore.json.
+        self.assertRegex(run, r"git fetch --no-tags --depth 1 origin main")
+        self.assertIn("./AltStore.json", run)
+        self.assertIn('cp "./AltStoreBeta.json"', run)
+        self.assertNotIn("altstore-beta branch", run)
+        self.assertNotIn("ls-remote", run)
+
+    def test_the_beta_source_is_pushed_with_the_deploy_key(self):
+        # Develop's rule lets only admins and deploy keys past (owner decision, 2026-11-26), so the checkout carries
+        # the repository's deploy key and AltStoreBeta.json is pushed with it, to the dispatched branch only.
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        self.assertEqual(step_named(beta, "Checkout")["with"], {"ssh-key": "${{ secrets.DEPLOY_KEY }}"})
+        self.assertLess(step_index(beta, "Refuse to run on main"), step_index(beta, "Checkout"))
+        run = step_named(beta, "Update AltStoreBeta.json on the dispatched branch")["run"]
+        self.assertIn('git push origin "HEAD:refs/heads/$BETA_BRANCH"', run)
+
+    def test_the_beta_workflow_has_no_orphan_branch_left(self):
+        text = (WORKFLOWS / "deploy-beta.yml").read_text(encoding="utf-8")
+        for gone in ("BETA_SOURCE_BRANCH", "git worktree", "switch --orphan", "ls-remote", "altstore-beta/altstore-beta.json"):
+            with self.subTest(gone):
+                self.assertNotIn(gone, text)
+        self.assertIn("EhPanda/main/AltStoreBeta.json", text)
+
+    # D-27: a beta is released under its own tag x.y.z-beta.<n>, on the commit this run built, and never under the
+    # plain version, which is the regular release's tag.
+    def test_the_beta_tag_is_chosen_before_the_build_from_the_projects_one_version(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        self.assertEqual(beta["env"]["RELEASE_TAG_SCRIPT_PATH"], "./actions-tool/release-tag.sh")
+        self.assertLess(step_index(beta, "Check build number"), step_index(beta, "Choose the beta tag"))
+        self.assertLess(step_index(beta, "Choose the beta tag"), step_index(beta, "Xcode archive"))
+        step = step_named(beta, "Choose the beta tag")
+        self.assertEqual(step["id"], "beta-tag")
+        run = code(step["run"])
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("MARKETING_VERSION = [0-9]+\\.[0-9]+\\.[0-9]+;", run)
+        self.assertIn("EhPanda.xcodeproj/project.pbxproj", run)
+        self.assertIn("::error::", run)
+        self.assertIn('bash "$RELEASE_TAG_SCRIPT_PATH" beta "$version" "$GITHUB_SHA"', run)
+        self.assertIn('echo "version=$version"', run)
+        self.assertIn('echo "tag=$tag"', run)
+        self.assertIn('"$GITHUB_OUTPUT"', run)
+
+    def test_the_tag_version_must_be_the_built_version(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        validate = step_named(beta, "Validate data")
+        self.assertEqual(validate["env"]["BETA_TAG_VERSION"], "${{ steps.beta-tag.outputs.version }}")
+        self.assertEqual(validate["env"]["RELEASE_VERSION"], "${{ steps.retrieve-data.outputs.version }}")
+        run = validate["run"]
+        self.assertRegex(run, r'\[\[ "\$RELEASE_VERSION" == "\$BETA_TAG_VERSION" \]\] \|\| \{[^\n]*::error::[^\n]*exit 1')
+
+    def test_a_beta_is_released_under_its_own_tag_on_the_built_commit(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        release = step_named(beta, "Release to GitHub")
+        self.assertEqual(release["with"]["tag_name"], "${{ steps.beta-tag.outputs.tag }}")
+        self.assertIs(release["with"]["prerelease"], True)
+        self.assertEqual(release["with"]["target_commitish"], "${{ github.sha }}")
+        text = (WORKFLOWS / "deploy-beta.yml").read_text(encoding="utf-8")
+        self.assertNotIn("tag_name: ${{ steps.retrieve-data.outputs.version }}", text)
+        self.assertRegex(prose(text), r"Each beta has its own tag x\.y\.z-beta\.<n>, created once on the commit this run "
+                                      r"built and never moved")
+
+    def test_the_beta_tag_is_checked_after_the_release_and_before_the_source_is_written(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        self.assertLess(step_index(beta, "Release to GitHub"), step_index(beta, "Check the beta tag"))
+        self.assertLess(step_index(beta, "Check the beta tag"),
+                        step_index(beta, "Update AltStoreBeta.json on the dispatched branch"))
+        step = step_named(beta, "Check the beta tag")
+        self.assertEqual(step["env"], {"BETA_TAG": "${{ steps.beta-tag.outputs.tag }}"})
+        self.assertIn('bash "$RELEASE_TAG_SCRIPT_PATH" verify "$BETA_TAG" "$GITHUB_SHA"', code(step["run"]))
+
+    def test_the_tag_suffix_never_reaches_altstore(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        step = step_named(beta, "Update AltStoreBeta.json on the dispatched branch")
+        run = code(step["run"])
+        self.assertIn('version="$(plutil -extract CFBundleShortVersionString raw -o - "$app_info_plist")"', run)
+        self.assertIn('--arg version "$version"', run)
+        self.assertIn('--arg marketingVersion "$version"', run)
+        self.assertIn('select(.name == "EhPanda-Beta.ipa") | .browser_download_url', run)
+        self.assertEqual(step["env"]["RELEASE_ASSETS"], "${{ steps.release.outputs.assets }}")
+        self.assertNotIn("-beta.", run)
+        self.assertNotIn("beta-tag", run)
+
+    def test_a_beta_dispatched_on_main_fails_before_it_builds_anything(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        guard = step_named(beta, "Refuse to run on main")
+        self.assertEqual(step_index(beta, "Refuse to run on main"), 0)
+        self.assertLess(step_index(beta, "Refuse to run on main"), step_index(beta, "Checkout"))
+        self.assertEqual(guard["env"], {"REF_TYPE": "${{ github.ref_type }}", "REF_NAME": "${{ github.ref_name }}"})
+        run = guard["run"]
+        self.assertIn('"$REF_TYPE" != "branch"', run)
+        self.assertIn('"$REF_NAME" == "main"', run)
+        self.assertEqual(run.count("::error::"), 2)
+        self.assertEqual(run.count("exit 1"), 2)
+
+    def test_the_beta_source_goes_to_the_dispatched_branch_never_to_main(self):
+        step, env = self.update_step()
+        self.assertEqual(step["env"]["BETA_BRANCH"], "${{ github.ref_name }}")
+        run = expand(step["run"], env)
+        self.assertIn('git push origin "HEAD:refs/heads/$BETA_BRANCH"', run)
+        self.assertIn('git commit -m "Update AltStoreBeta.json"', run)
+        self.assertIn('git add -- "./AltStoreBeta.json"', run.replace("${ALTSTORE_BETA_JSON_PATH#./}", "./AltStoreBeta.json"))
+        # The only push goes to the dispatched branch, never forced, and nothing pushes main.
+        pushes = re.findall(r"git push[^\n]*", run)
+        self.assertEqual(len(pushes), 1)
+        self.assertNotIn("--force", run)
+        self.assertNotIn("refs/heads/main", run)
+        # The branch may have moved during the build: every attempt starts from its latest tip, re-derives the
+        # source from the tip's file, and the build number is checked against main's AltStore.json and that file.
+        self.assertIn("for attempt in", run)
+        self.assertIn('git fetch --no-tags --depth 1 origin "refs/heads/$BETA_BRANCH"', run)
+        self.assertIn("git reset --quiet --mixed FETCH_HEAD", run)
+        self.assertIn('bash "$check_build_number_path" "$build_version" "$release_json" "$beta_json"', run)
+        self.assertLess(run.index("git reset --quiet --mixed FETCH_HEAD"), run.index('-f "$filter_path" "$source_json"'))
+        self.assertLess(run.index('-f "$filter_path" "$source_json"'), run.index("git push"))
+
+    def test_the_branch_is_checked_out_as_a_branch_and_may_push(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        checkout = step_named(beta, "Checkout")
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        # No `ref:` override: a branch ref is checked out as that branch at the commit the run was dispatched for.
+        self.assertNotIn("ref", checkout.get("with", {}))
+        self.assertEqual(beta["jobs"]["Deploy"]["permissions"], {"contents": "write"})
+
+    @classmethod
+    def update_step(cls):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        return step_named(beta, "Update AltStoreBeta.json on the dispatched branch"), beta.get("env", {})
+
+    def test_the_versions_get_every_language_of_the_notes_like_the_regular_release(self):
+        # The regular release passes localizedDescriptions from release_notes.py (deploy.yml); a beta version
+        # used to carry English only.
+        step, env = self.update_step()
+        run = expand(step["run"], env)
+        self.assertEqual(env["RELEASE_NOTES_TOOL_PATH"], load(WORKFLOWS / "deploy.yml")["env"]["RELEASE_NOTES_TOOL_PATH"])
+        self.assertEqual(env["RELEASE_NOTES_DIR"], load(WORKFLOWS / "deploy.yml")["env"]["RELEASE_NOTES_DIR"])
+        self.assertIn('notes_path="./ReleaseNotes/$version.md"', run)
+        self.assertIn('python3 "./actions-tool/release_notes.py" check "$notes_path"', run)
+        self.assertIn('notes="$(python3 "./actions-tool/release_notes.py" english "$notes_path")"', run)
+        self.assertIn('localized_notes="$(python3 "./actions-tool/release_notes.py" altstore "$notes_path")"', run)
+        self.assertIn('--arg localizedDescription "$notes"', run)
+        self.assertIn('--argjson localizedDescriptions "$localized_notes"', run)
+        # Without a notes file the beta keeps the release description, in English only, as plain paragraphs like
+        # the notes: release_notes.py refuses bullets and drops none of the text.
+        self.assertIn("localized_notes=null", run)
+        self.assertIn('notes="$(printf \'%s\' "$RELEASE_DESCRIPTION" | python3 "./actions-tool/release_notes.py" '
+                      'description altstore)"', run)
+        self.assertIn('notes="$RELEASE_TITLE"', run)
+
+    def test_the_description_is_checked_before_the_build_and_bulleted_only_on_github(self):
+        beta = load(WORKFLOWS / "deploy-beta.yml")
+        self.assertLess(step_index(beta, "Check the release description"), step_index(beta, "Xcode archive"))
+        check = step_named(beta, "Check the release description")
+        self.assertEqual(check["env"], {"RELEASE_DESCRIPTION": "${{ inputs.releaseDescription }}"})
+        self.assertIn('description altstore > /dev/null', check["run"])
+        body = step_named(beta, "Write the release body")
+        self.assertLess(step_index(beta, "Write the release body"), step_index(beta, "Release to GitHub"))
+        self.assertIn('description github > "$body_path"', body["run"])
+        release = step_named(beta, "Release to GitHub")["with"]
+        self.assertEqual(release["body_path"], "${{ env.BETA_RELEASE_BODY_PATH }}")
+        self.assertNotIn("body", release)
+
+    def test_every_beta_takes_its_metadata_from_the_template_and_only_keeps_the_published_versions(self):
+        step, env = self.update_step()
+        run = expand(step["run"], env)
+        self.assertIn('template_path="$PWD/./actions-tool/altstore-beta.template.json"', run)
+        self.assertIn('beta_json="$PWD/./AltStoreBeta.json"', run)
+        # The template is the base of every run; the first beta has no published file to take versions from.
+        self.assertIn('source_json="$template_path"', run)
+        self.assertNotIn('source_json="$beta_json"', run)
+        self.assertEqual(len(re.findall(r'-f "\$filter_path" "\$source_json"', run)), 1)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_a_template_fix_reaches_the_live_source_and_the_published_versions_stay(self):
+        step, env = self.update_step()
+        run = expand(step["run"], env)
+        match = re.search(r"jq --slurpfile published \"\$beta_json\" \\\n\s*'([^']+)' \"\$template_path\"", run)
+        self.assertIsNotNone(match, "the step no longer carries the versions over with jq")
+        program = match.group(1)
+        template = json.loads((ROOT / "actions-tool" / "altstore-beta.template.json").read_text(encoding="utf-8"))
+        old_version = {"version": "3.0.0", "buildVersion": "159", "marketingVersion": "3.0.0",
+                       "date": "2026-11-11T14:08:57Z", "localizedDescription": "Old.", "downloadURL": "https://example.com/a.ipa",
+                       "size": 1, "sha256": "ff", "minOSVersion": "27.0"}
+        live = json.loads(json.dumps(template))
+        live["subtitle"] = "Stale subtitle"
+        live["iconURL"] = "https://example.com/old-icon.png"
+        live["apps"][0].update(beta=True, subtitle="Stale", appPermissions={"entitlements": [], "privacy": {}},
+                               versions=[old_version])
+        with tempfile.TemporaryDirectory() as folder:
+            live_path = pathlib.Path(folder) / "live.json"
+            template_path = pathlib.Path(folder) / "template.json"
+            live_path.write_text(json.dumps(live), encoding="utf-8")
+            template_path.write_text(json.dumps(template), encoding="utf-8")
+            base = json.loads(subprocess.run(["jq", "--slurpfile", "published", str(live_path), program, str(template_path)],
+                                             capture_output=True, text=True, check=True).stdout)
+        expected = json.loads(json.dumps(template))
+        expected["apps"][0]["versions"] = [old_version]
+        self.assertEqual(base, expected)
+
+    def test_the_beta_source_lists_the_permissions_of_the_beta_ipa(self):
+        step, env = self.update_step()
+        run = expand(step["run"], env)
+        self.assertIn('entitlements="$(bash "./actions-tool/ipa-entitlements.sh" "$app_path")"', run)
+        self.assertIn('--argjson entitlements "$entitlements"', run)
+        self.assertIn('--argjson privacy "$privacy"', run)
+        self.assertIn("jq -e 'type == \"array\"'", run.replace("\\\"", "\""))
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class ReleasesDoNotTestTests(unittest.TestCase):
+    """Owner decision: a release neither runs the test suite nor waits for the Test workflow. Tests are test.yml's
+    job, on every branch push; a release is built from a commit the owner has already seen pass."""
+
+    # (workflow file, release job) -> that job's permissions
+    RELEASES = {("deploy.yml", "Deploy"): {"contents": "write"},
+                ("deploy.yml", "Announce"): {"contents": "read"},
+                ("deploy.yml", "AltStorePAL"): {"contents": "read"},
+                ("marketplace-upload.yml", "AltStorePAL"): {"contents": "read"},
+                ("deploy-beta.yml", "Deploy"): {"contents": "write"},
+                ("publish-pal.yml", "ProcessADP"): {"contents": "read"},
+                ("publish-pal.yml", "Publish"): {"contents": "write"}}
+
+    def test_no_release_runs_tests_or_waits_on_them(self):
+        for name in sorted({name for name, _ in self.RELEASES}):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                body = code(text)
+                names = [step.get("name") for step in steps(load(WORKFLOWS / name))]
+                for step in ("Run tests", "Require passing tests"):
+                    self.assertNotIn(step, names)
+                self.assertNotRegex(body, r"xcodebuild\s+(clean\s+)?(build-for-)?test\b")
+                self.assertNotIn("-testPlan", body)
+                self.assertNotIn("FeatureTests", body)
+                for needle in ("require-passing-tests", "test.yml", "workflow_run", "actions/workflows", "TESTED_SHA"):
+                    self.assertNotIn(needle, body)
+        self.assertFalse((ROOT / "actions-tool" / "require-passing-tests.sh").exists())
+
+    def test_no_release_job_may_read_workflow_runs(self):
+        for (name, job_name), permissions in self.RELEASES.items():
+            with self.subTest(workflow=name, job=job_name):
+                self.assertEqual(load(WORKFLOWS / name)["jobs"][job_name]["permissions"], permissions)
+
+    def test_the_test_workflow_runs_the_feature_tests_on_every_branch_push(self):
+        # `xcodebuild clean test -testPlan FeatureTests` on iPhone Air, iOS 27.0, on every push to a branch.
+        document = load(WORKFLOWS / "test.yml")
+        run = " ".join(code(step_named(document, "Run tests")["run"]).split())
+        self.assertIn("xcodebuild clean test", run)
+        self.assertIn("-testPlan FeatureTests", run)
+        self.assertIn("-destination 'platform=iOS Simulator,name=iPhone Air,OS=27.0'", run)
+        # No paths filter. A tag push has no run: moving a release's tag is a push too, and must not start the suite.
+        self.assertEqual(document.get("on", document.get("true")),
+                         {"push": {"branches": ["**"]}, "workflow_dispatch": None})
+
+
+PAL_SECRETS = ["APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_PRIVATE_KEY", "DISTRIBUTION_CERTIFICATE",
+               "DISTRIBUTION_CERTIFICATE_PASSWORD", "PROVISIONING_PROFILE_APP", "PROVISIONING_PROFILE_SHARE_EXTENSION",
+               "APPLE_TEAM_ID"]
+PAL_VARIABLES = ["ALTSTORE_PAL_MARKETPLACE_ID"]
+# The repository secrets the archive and the dSYM upload read (deploy.yml passes them with `secrets: inherit`).
+PAL_REPOSITORY_SECRETS = ["TELEMETRYDECK_APP_ID", "TELEMETRYDECK_SALT", "SENTRY_DSN", "SENTRY_AUTH_TOKEN"]
+PAL_UPLOAD_STEPS = [
+    "Checkout",
+    "Read the version",
+    "Check the release notes",
+    "Write the key for the build number check",
+    "Check build number",
+    "Remove the key before the build",
+    "Install iOS 27 Platform",
+    "Show Xcode version",
+    "Set up signing",
+    "Xcode archive",
+    "Verify analytics credentials",
+    "Verify crash reporting DSN",
+    "Verify marketplace build",
+    "Upload dSYMs",
+    "Keep the dSYMs",
+    "Export .ipa file",
+    "Tear down signing",
+    "Write the key for the upload",
+    "Upload to App Store Connect",
+    "Wait for the build",
+    "Ensure the notarization version",
+    "Fill What's New",
+    "Attach the build",
+    "Submit for notarization",
+    "Upload the call record",
+    "Remove the API key",
+]
+# The steps after the signing teardown that run only with `submit` on (owner decisions, 2026-11-26).
+PAL_SUBMIT_STEPS = ["Wait for the build", "Ensure the notarization version", "Fill What's New",
+                    "Attach the build", "Submit for notarization"]
+# The check before the build that runs only with `submit` on.
+PAL_SUBMIT_CHECKS = ["Check the release notes"]
+PAL_ALWAYS_STEPS = ["Remove the key before the build", "Tear down signing", "Upload the call record",
+                    "Remove the API key"]
+# The steps that write the API key, and the steps that make an App Store Connect call (each takes the key's path from
+# the writing step's output into its own `env:`).
+PAL_KEY_WRITES = {"Write the key for the build number check": "check-key", "Write the key for the upload": "upload-key"}
+PAL_CALL_STEPS = {"Check build number": "check-key", "Upload to App Store Connect": "upload-key",
+                  "Wait for the build": "upload-key", "Ensure the notarization version": "upload-key",
+                  "Fill What's New": "upload-key", "Attach the build": "upload-key",
+                  "Submit for notarization": "upload-key"}
+# What no step after the signing teardown may name.
+PAL_SIGNING_NAMES = ["DISTRIBUTION_CERTIFICATE", "DISTRIBUTION_CERTIFICATE_PASSWORD", "PROVISIONING_PROFILE_APP",
+                     "PROVISIONING_PROFILE_SHARE_EXTENSION", "APPLE_TEAM_ID", "APP_STORE_CONNECT_PRIVATE_KEY",
+                     "MARKETPLACE_KEYCHAIN", "MARKETPLACE_XCCONFIG", "MARKETPLACE_EXPORT_OPTIONS"]
+PAL_SUBMIT_INPUT = {"description": "Submit the uploaded build for notarization", "required": False,
+                    "type": "boolean", "default": False}
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class PalUploadJobTests(unittest.TestCase):
+    """marketplace-upload.yml's `AltStorePAL` job (20-04, amended 2026-11-21, 2026-11-25 and 2026-11-26; D-07, D-21,
+    D-26): it archives the marketplace build on its own, verifies it, exports the .ipa and uploads it through the Build
+    Upload API with the owner's individual key, and with `submit` on submits it for notarization in the same job
+    (owner decisions, 2026-11-26). deploy.yml calls it after each release with `submit`
+    on; a hand dispatch submits only when asked."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = WORKFLOWS / "marketplace-upload.yml"
+        cls.text = cls.path.read_text(encoding="utf-8")
+        cls.upload = load(cls.path)
+        cls.env = cls.upload.get("env", {})
+        cls.job = cls.upload["jobs"]["AltStorePAL"]
+        cls.deploy = load(WORKFLOWS / "deploy.yml")
+        cls.deploy_env = cls.deploy.get("env", {})
+
+    def run_text(self, name):
+        return expand(code(step_named(self.job, name).get("run", "")), {**self.env, **self.job.get("env", {})})
+
+    def test_it_is_the_only_job_and_is_called_by_deploy_or_started_by_hand(self):
+        self.assertEqual(list(self.upload["jobs"]), ["AltStorePAL"])
+        triggers = self.upload.get("on", self.upload.get("true"))
+        # The version and build number come from the checked-out project; the one input is `submit`, off unless set
+        # (owner decisions, 2026-11-26). No push starts it.
+        self.assertEqual(triggers, {"workflow_call": {"inputs": {"submit": PAL_SUBMIT_INPUT}},
+                                    "workflow_dispatch": {"inputs": {"submit": PAL_SUBMIT_INPUT}}})
+        text = code(self.text)
+        for word in ("push", "pull_request", "schedule", "release", "workflow_run"):
+            with self.subTest(trigger=word):
+                self.assertNotRegex(text, rf"(?m)^\s*{word}:")
+
+    def test_deploy_calls_it_after_a_successful_release_to_submit(self):
+        self.assertEqual(self.deploy["jobs"]["AltStorePAL"], {
+            "needs": "Deploy",
+            "permissions": {"contents": "read"},
+            "uses": "./.github/workflows/marketplace-upload.yml",
+            "with": {"submit": True},
+            "secrets": "inherit",
+        })
+
+    def test_it_runs_in_the_protected_environment(self):
+        self.assertNotIn("needs", self.job)
+        self.assertNotIn("if", self.job)
+        environment = self.job["environment"]
+        name = environment["name"] if isinstance(environment, dict) else environment
+        self.assertEqual(name, "app-marketplace")
+        self.assertEqual(self.job["permissions"], {"contents": "read"})
+        self.assertEqual(self.job["timeout-minutes"], 240)
+        self.assertEqual(self.job["concurrency"], {"group": "pal-upload", "cancel-in-progress": False})
+
+    def test_the_steps_run_in_order(self):
+        self.assertEqual([step.get("name") for step in self.job["steps"]], PAL_UPLOAD_STEPS)
+
+    def test_the_checkout_cannot_push(self):
+        checkout = step_named(self.job, "Checkout")
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+
+    def test_the_version_is_the_projects(self):
+        version = step_named(self.job, "Read the version")
+        self.assertEqual(version["id"], "version")
+        run = self.run_text("Read the version")
+        for needle in ("MARKETING_VERSION", "EhPanda.xcodeproj/project.pbxproj", "ALTSTORE_PAL_MARKETPLACE_ID",
+                       'echo "version=', "GITHUB_OUTPUT"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run)
+        for name in ("Check build number", "Verify marketplace build", "Upload to App Store Connect",
+                     "Wait for the build",
+                     "Ensure the notarization version", "Submit for notarization", "Check the release notes",
+                     "Fill What's New"):
+            with self.subTest(step=name):
+                self.assertEqual(step_named(self.job, name)["env"]["VERSION"], "${{ steps.version.outputs.version }}")
+        self.assertEqual(set(re.findall(r"inputs\.(\w+)", json.dumps(self.job))), {"submit"})
+        self.assertNotIn("github.event.", json.dumps(self.job))
+
+    def test_the_build_number_is_checked_against_the_pal_source_and_app_store_connect(self):
+        run = self.run_text("Check build number")
+        self.assertRegex(run, r"git fetch --no-tags --depth 1 origin main")
+        self.assertIn("FETCH_HEAD", run)
+        self.assertIn("./AltStorePAL.json", run)
+        self.assertIn("actions-tool/check-build-number.sh", run)
+        self.assertIn("actions-tool/asc.py\" check-build", run)
+        self.assertIn("CURRENT_PROJECT_VERSION", run)
+        # D-26: the PAL build carries the Classic release's build number, so the Classic sources are not compared.
+        for source in ("./AltStore.json", "./SideStore.json", "./AltStoreBeta.json"):
+            with self.subTest(source=source):
+                self.assertNotIn(source, run)
+
+    def test_the_build_number_is_checked_before_the_build(self):
+        self.assertLess(step_index(self.job, "Check build number"), step_index(self.job, "Xcode archive"))
+
+    def test_it_archives_the_marketplace_build_on_its_own(self):
+        run = self.run_text("Xcode archive")
+        self.assertIn("xcodebuild archive", run)
+        self.assertIn('-xcconfig "$MARKETPLACE_XCCONFIG"', run)
+        self.assertIn('-archivePath "/tmp/action-builds/EhPanda-AltStorePAL.xcarchive"', run)
+        self.assertNotIn("CODE_SIGNING_ALLOWED=NO", run)
+        self.assertNotIn("Config/Marketplace.xcconfig", run)
+        self.assertIn("marketplace-signing.sh\" setup", self.run_text("Set up signing"))
+        # Never the Classic archive: not reused, not re-signed.
+        self.assertNotEqual(self.job["env"]["PAL_ARCHIVE_PATH"], self.deploy_env["ARCHIVE_PATH"])
+        for step in self.job["steps"]:
+            with self.subTest(step=step.get("name")):
+                run = expand(code(step.get("run", "")), {**self.env, **self.job.get("env", {})})
+                self.assertNotIn(self.deploy_env["ARCHIVE_PATH"], run)
+                self.assertNotIn(self.deploy_env["PAYLOAD_PATH"], run)
+                self.assertFalse(step.get("uses", "").startswith("actions/download-artifact@"))
+
+    def test_nothing_asks_xcode_to_make_signing_records(self):
+        # D-07: no automatic signing, so Xcode never creates or downloads a profile, certificate or App ID.
+        self.assertNotIn("allowProvisioningUpdates", self.text)
+        self.assertNotIn("allowProvisioningUpdates", (ROOT / "actions-tool" / "marketplace-signing.sh").read_text())
+
+    def test_the_marketplace_build_is_verified_before_upload(self):
+        run = self.run_text("Verify marketplace build")
+        for needle in ("app.ehpanda.store", ".ShareExtension", "CFBundleDisplayName", "EhPanda",
+                       "ehpanda-marketplace", "EhPandaURLScheme", "EhPandaDistributionChannel", "altstorePAL",
+                       "PrivacyInfo.xcprivacy", "codesign --verify --deep --strict", "Authority=Apple Distribution: ",
+                       "CFBundleShortVersionString", "get-task-allow", "check-build-number.sh"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run)
+        self.assertLess(step_index(self.job, "Verify marketplace build"), step_index(self.job, "Export .ipa file"))
+
+    def test_the_export_only_signs_and_writes_the_ipa(self):
+        self.assertNotIn("env", step_named(self.job, "Export .ipa file"))
+        run = self.run_text("Export .ipa file")
+        for needle in ("xcodebuild -exportArchive", '-archivePath "/tmp/action-builds/EhPanda-AltStorePAL.xcarchive"',
+                       '-exportOptionsPlist "$MARKETPLACE_EXPORT_OPTIONS"',
+                       '-exportPath "/tmp/action-builds/EhPanda-AltStorePAL-export"',
+                       '[[ -f "/tmp/action-builds/EhPanda-AltStorePAL-export/EhPanda.ipa" ]]'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run)
+        for word in ("-authentication", "altool"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, run)
+        with open(ROOT / "actions-tool" / "ExportOptions-marketplace.plist", "rb") as handle:
+            options = plistlib.load(handle)
+        self.assertEqual(options, {"destination": "export", "manageAppVersionAndBuildNumber": False,
+                                   "method": "app-store-connect", "provisioningProfiles": {},
+                                   "signingCertificate": "Apple Distribution", "signingStyle": "manual",
+                                   "teamID": "", "uploadSymbols": True})
+
+    def test_the_upload_goes_through_the_build_upload_api_with_the_key(self):
+        upload = step_named(self.job, "Upload to App Store Connect")
+        self.assertNotIn("if", upload)
+        self.assertEqual(upload["env"], {
+            "APP_STORE_CONNECT_KEY_ID": "${{ secrets.APP_STORE_CONNECT_KEY_ID }}",
+            "ASC_KEY_PATH": "${{ steps.upload-key.outputs.key_path }}",
+            "VERSION": "${{ steps.version.outputs.version }}",
+            "BUILD_NUMBER": "${{ steps.build-number.outputs.build }}",
+            "SUBMIT": "${{ inputs.submit }}",
+        })
+        self.assertIn('upload_id="$(python3 "$ASC_TOOL_PATH" upload --app "$ASC_APP_ID" --version "$VERSION" '
+                      '--build "$BUILD_NUMBER" --ipa "$PAL_EXPORT_PATH/$SCHEME_NAME.ipa" --timeout ',
+                      code(upload["run"]))
+        self.assertEqual(expand("$PAL_EXPORT_PATH/$SCHEME_NAME.ipa", {**self.env, **self.job["env"]}),
+                         "/tmp/action-builds/EhPanda-AltStorePAL-export/EhPanda.ipa")
+        self.assertEqual(step_index(self.job, "Write the key for the upload"),
+                         step_index(self.job, "Tear down signing") + 1)
+        self.assertEqual(step_index(self.job, "Upload to App Store Connect"),
+                         step_index(self.job, "Write the key for the upload") + 1)
+        run = self.run_text("Upload to App Store Connect")
+        for word in ("xcodebuild", "altool", "-authentication"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, run)
+
+    def test_only_the_submission_steps_wait_for_submit(self):
+        for step in self.job["steps"]:
+            name = step.get("name")
+            with self.subTest(step=name):
+                if name in PAL_SUBMIT_CHECKS + PAL_SUBMIT_STEPS:
+                    self.assertEqual(step.get("if"), "inputs.submit")
+                elif name in PAL_ALWAYS_STEPS:
+                    self.assertEqual(step.get("if"), "always()")
+                else:
+                    self.assertNotIn("if", step)
+
+    def test_the_client_calls_are_the_check_the_upload_then_the_submission(self):
+        text = "\n".join(self.run_text(step["name"]) for step in self.job["steps"] if "run" in step)
+        self.assertEqual(re.findall(r'actions-tool/asc\.py" ([\w-]+)', text),
+                         ["check-build", "upload", "wait-build", "ensure-version", "whats-new", "attach-build",
+                          "submit"])
+        for needle in ("adp-id", "pal_publish.py"):
+            with self.subTest(needle=needle):
+                self.assertNotIn(needle, text)
+
+    def test_the_signing_material_is_gone_before_the_upload(self):
+        teardown = step_index(self.job, "Tear down signing")
+        self.assertEqual(teardown, step_index(self.job, "Export .ipa file") + 1)
+        self.assertEqual(code(step_named(self.job, "Tear down signing")["run"]).strip(),
+                         'bash "$SIGNING_SCRIPT_PATH" teardown')
+        self.assertLess(teardown, step_index(self.job, "Upload to App Store Connect"))
+        for name in PAL_SUBMIT_STEPS:
+            self.assertLess(teardown, step_index(self.job, name))
+        for step in self.job["steps"][teardown + 1:]:
+            with self.subTest(step=step.get("name")):
+                # Only the step that writes the key again holds the .p8; no step holds the signing material.
+                allowed_names = {"APP_STORE_CONNECT_PRIVATE_KEY"} if step.get("name") in PAL_KEY_WRITES else set()
+                for secret in set(PAL_SIGNING_NAMES) - allowed_names:
+                    self.assertNotIn(secret, json.dumps(step))
+                secret_names = {name for name, value in step.get("env", {}).items() if "secrets." in str(value)}
+                self.assertLessEqual(secret_names, {"APP_STORE_CONNECT_KEY_ID"} | allowed_names)
+                self.assertNotIn("xcodebuild", expand(code(step.get("run", "")),
+                                                      {**self.env, **self.job.get("env", {})}))
+
+    def test_the_submission_waits_for_the_build_and_chains_its_ids(self):
+        wait = step_named(self.job, "Wait for the build")
+        self.assertEqual(wait["id"], "wait-build")
+        self.assertEqual(wait["env"]["BUILD_NUMBER"], "${{ steps.build-number.outputs.build }}")
+        run = code(wait["run"])
+        self.assertIn('wait-build --app "$ASC_APP_ID" --version "$VERSION" --build "$BUILD_NUMBER" --timeout ', run)
+        self.assertIn('echo "build_id=', run)
+        # The wait leaves two hours for the build and upload.
+        timeout = int(re.search(r"--timeout (\d+)", run).group(1))
+        self.assertLessEqual(timeout, (self.job["timeout-minutes"] - 120) * 60)
+        # The upload's wait and the build's wait together leave an hour for the build and the export.
+        upload_run = code(step_named(self.job, "Upload to App Store Connect")["run"])
+        upload_timeout = int(re.search(r"--timeout (\d+)", upload_run).group(1))
+        self.assertLessEqual(upload_timeout + timeout, (self.job["timeout-minutes"] - 60) * 60)
+        ensure = step_named(self.job, "Ensure the notarization version")
+        self.assertEqual(ensure["id"], "ensure-version")
+        self.assertIn('ensure-version --app "$ASC_APP_ID" --version "$VERSION"', code(ensure["run"]))
+        self.assertIn('echo "version_id=', code(ensure["run"]))
+        attach = step_named(self.job, "Attach the build")
+        self.assertEqual(attach["env"]["VERSION_ID"], "${{ steps.ensure-version.outputs.version_id }}")
+        self.assertEqual(attach["env"]["BUILD_ID"], "${{ steps.wait-build.outputs.build_id }}")
+        self.assertIn('attach-build --version-id "$VERSION_ID" --build-id "$BUILD_ID"', code(attach["run"]))
+        submit = step_named(self.job, "Submit for notarization")
+        self.assertEqual(submit["env"]["VERSION_ID"], "${{ steps.ensure-version.outputs.version_id }}")
+        for needle in ('submit --app "$ASC_APP_ID" --version-id "$VERSION_ID"', "GITHUB_STEP_SUMMARY",
+                       "Publish AltStore PAL"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, code(submit["run"]))
+        for name in PAL_SUBMIT_STEPS:
+            with self.subTest(step=name):
+                env = step_named(self.job, name)["env"]
+                self.assertEqual(env["APP_STORE_CONNECT_KEY_ID"], "${{ secrets.APP_STORE_CONNECT_KEY_ID }}")
+                self.assertEqual(env["ASC_KEY_PATH"], "${{ steps.upload-key.outputs.key_path }}")
+
+    def test_the_summary_says_whether_the_run_submits(self):
+        upload = step_named(self.job, "Upload to App Store Connect")
+        self.assertEqual(upload["env"]["SUBMIT"], "${{ inputs.submit }}")
+        self.assertEqual(upload["env"]["BUILD_NUMBER"], "${{ steps.build-number.outputs.build }}")
+        run = self.run_text("Upload to App Store Connect")
+        for needle in ("GITHUB_STEP_SUMMARY", '"$SUBMIT" == "true"', "collaborator", "Publish AltStore PAL",
+                       "Build upload"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run)
+        self.assertLess(run.index('asc.py" upload'), run.index("GITHUB_STEP_SUMMARY"))
+
+    def test_the_call_record_is_kept_even_when_a_step_fails(self):
+        upload = step_named(self.job, "Upload the call record")
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["if"], "always()")
+        self.assertIn("asc-calls.jsonl", upload["with"]["path"])
+        self.assertEqual(upload["with"]["name"], "asc-call-record-${{ steps.version.outputs.version }}-upload")
+        self.assertIn("asc-calls.jsonl", self.run_text("Write the key for the build number check"))
+        # It follows every call the client makes, and only the key's removal comes after it.
+        self.assertEqual(step_index(self.job, "Upload the call record"), len(self.job["steps"]) - 2)
+        for name in PAL_SUBMIT_STEPS:
+            self.assertLess(step_index(self.job, name), step_index(self.job, "Upload the call record"))
+
+    def test_whats_new_comes_from_the_release_notes(self):
+        self.assertEqual(self.env["RELEASE_NOTES_DIR"], "./ReleaseNotes")
+        self.assertEqual(self.env["RELEASE_NOTES_TOOL_PATH"], "./actions-tool/release_notes.py")
+        self.assertLess(step_index(self.job, "Check the release notes"),
+                        step_index(self.job, "Write the key for the build number check"))
+        self.assertIn('./actions-tool/release_notes.py" check "./ReleaseNotes/$VERSION.md"',
+                      self.run_text("Check the release notes"))
+        fill = step_named(self.job, "Fill What's New")
+        self.assertEqual(fill["env"]["VERSION_ID"], "${{ steps.ensure-version.outputs.version_id }}")
+        self.assertIn('./actions-tool/asc.py" whats-new --version-id "$VERSION_ID" '
+                      '--notes "./ReleaseNotes/$VERSION.md"', self.run_text("Fill What's New"))
+        self.assertLess(step_index(self.job, "Ensure the notarization version"),
+                        step_index(self.job, "Fill What's New"))
+        self.assertLess(step_index(self.job, "Fill What's New"), step_index(self.job, "Attach the build"))
+
+    def test_the_api_key_is_on_disk_only_while_app_store_connect_is_called(self):
+        # WR-02: the archive runs build-time code of the project's dependencies (macros and package plugins), and that
+        # code could read the individual key. So no step that runs or downloads for xcodebuild may run while the key is
+        # on disk: it is written for the build number check, removed before the build, and written again after the
+        # signing teardown.
+        present = False
+        written = []
+        for step in self.job["steps"]:
+            name = step.get("name")
+            run = code(step.get("run", ""))
+            if 'signing.sh" api-key' in expand(run, {**self.env, **self.job.get("env", {})}):
+                present = True
+                written.append(name)
+            elif 'signing.sh" teardown' in expand(run, {**self.env, **self.job.get("env", {})}):
+                present = False
+            with self.subTest(step=name):
+                if present and name not in PAL_KEY_WRITES:
+                    self.assertNotIn("xcodebuild", json.dumps(step))
+                    self.assertNotIn("nick-fields/retry", step.get("uses", ""))
+        self.assertEqual(written, list(PAL_KEY_WRITES))
+        self.assertLess(step_index(self.job, "Check build number"), step_index(self.job, "Remove the key before the build"))
+        self.assertLess(step_index(self.job, "Remove the key before the build"), step_index(self.job, "Set up signing"))
+        self.assertLess(step_index(self.job, "Remove the key before the build"), step_index(self.job, "Xcode archive"))
+        self.assertLess(step_index(self.job, "Tear down signing"), step_index(self.job, "Write the key for the upload"))
+        removal = step_named(self.job, "Remove the key before the build")
+        self.assertEqual(removal["if"], "always()")
+        self.assertEqual(code(removal["run"]).strip(), 'bash "$SIGNING_SCRIPT_PATH" teardown')
+        self.assertNotIn("env", removal)
+
+    def test_the_keys_path_travels_through_step_env_and_never_through_the_job_environment(self):
+        for name, key_step in PAL_KEY_WRITES.items():
+            with self.subTest(step=name):
+                step = step_named(self.job, name)
+                self.assertEqual(step["id"], key_step)
+                self.assertEqual(set(step["env"]), {"APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_PRIVATE_KEY"})
+                self.assertNotIn("ASC_KEY_PATH", step["run"])
+        # Nothing writes ASC_KEY_PATH to GITHUB_ENV: not a step, not the signing script.
+        for step in self.job["steps"]:
+            with self.subTest(step=step.get("name")):
+                self.assertNotRegex(step.get("run", ""), r"ASC_KEY_PATH[^\n]*GITHUB_ENV")
+        self.assertNotIn("ASC_KEY_PATH", json.dumps(self.job.get("env", {})))
+        script = (ROOT / "actions-tool" / "marketplace-signing.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(script, r"export_env\s+ASC_KEY_PATH")
+        self.assertRegex(script, r"export_output\s+key_path\s")
+        # Each step that calls App Store Connect takes the path of the key written for it, and only those steps do.
+        for step in self.job["steps"]:
+            name = step.get("name")
+            with self.subTest(step=name):
+                if name in PAL_CALL_STEPS:
+                    self.assertEqual(step["env"]["ASC_KEY_PATH"], f"${{{{ steps.{PAL_CALL_STEPS[name]}.outputs.key_path }}}}")
+                    self.assertIn("asc.py", self.run_text(name))
+                else:
+                    self.assertNotIn("ASC_KEY_PATH", json.dumps(step.get("env", {})))
+                    self.assertNotIn("asc.py", self.run_text(name) if "run" in step else "")
+
+    def test_the_api_key_is_removed_last_whatever_happens(self):
+        last = self.job["steps"][-1]
+        self.assertEqual(last["name"], "Remove the API key")
+        self.assertEqual(last["if"], "always()")
+        self.assertEqual(code(last["run"]).strip(), 'bash "$SIGNING_SCRIPT_PATH" teardown')
+
+    def test_no_step_stamps_tags_or_releases(self):
+        for step in self.job["steps"]:
+            run = code(step.get("run", ""))
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("package-channel.sh", expand(run, self.env))
+                self.assertNotRegex(run, r"\bgit\s+(tag|push)\b")
+                self.assertNotRegex(run, r"\bgh\s+release\b")
+                self.assertNotIn("action-gh-release", step.get("uses", ""))
+
+    def test_secrets_reach_steps_only_through_env_and_are_never_echoed(self):
+        for step in self.job["steps"]:
+            run = step.get("run", "")
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("secrets.", run)
+                self.assertNotRegex(run, r"set -[a-z]*x")
+                for name in PAL_SECRETS:
+                    self.assertNotRegex(code(run), rf"(echo|printf)[^\n|]*\$\{{?{name}\b(?![^\n]*base64)")
+        self.assertNotIn("secrets.", json.dumps(self.job.get("env", {})))
+
+    def test_the_checks_see_no_signing_secret(self):
+        for name in ("Read the version", "Check the release notes", "Install iOS 27 Platform",
+                     "Verify analytics credentials", "Verify crash reporting DSN"):
+            with self.subTest(step=name):
+                self.assertNotIn("secrets.", json.dumps(step_named(self.job, name).get("env", {})))
+
+    def test_the_job_uses_exactly_the_documented_secrets(self):
+        # An individual key (owner decision, 2026-11-26): its ID and its .p8 are the only App Store Connect secrets.
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", json.dumps(self.job))),
+                         set(PAL_SECRETS) | set(PAL_REPOSITORY_SECRETS))
+
+    def test_the_header_lists_every_secret_and_variable(self):
+        header = "\n".join(line for line in self.text.splitlines() if line.startswith("#"))
+        used = set(re.findall(r"(?:secrets|vars)\.(\w+)", json.dumps(self.job))) - {"GITHUB_TOKEN"}
+        for name in set(PAL_SECRETS) | set(PAL_VARIABLES) | used:
+            with self.subTest(name=name):
+                self.assertIn(name, header)
+        self.assertTrue(set(PAL_SECRETS) <= used)
+        self.assertTrue(set(PAL_VARIABLES) <= used)
+        for needle in ("app-marketplace", "D-07", "D-21", "D-26", "publish-pal.yml", "submit", "individual",
+                       "Build Upload API"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, header)
+
+
+class SigningTeardownTests(unittest.TestCase):
+    """actions-tool/marketplace-signing.sh: `api-key` hands the key's path to the workflow as a step output, never
+    through the job's environment, and `teardown` removes the signing material and the key (WR-02; owner decision,
+    2026-11-26). A stand-in `security` on PATH records the keychain calls, so the test never touches a real keychain."""
+
+    def test_the_key_path_is_a_step_output_and_teardown_removes_everything(self):
+        script = ROOT / "actions-tool" / "marketplace-signing.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = pathlib.Path(directory)
+            (tmp / "bin").mkdir()
+            (tmp / "home").mkdir()
+            runner = tmp / "runner"
+            runner.mkdir()
+            stand_in = tmp / "bin" / "security"
+            stand_in.write_text('#!/bin/sh\necho "$*" >> "$SECURITY_LOG"\n', encoding="utf-8")
+            stand_in.chmod(0o755)
+            env = {"PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", "HOME": str(tmp / "home"),
+                   "RUNNER_TEMP": str(runner), "SECURITY_LOG": str(tmp / "security.log"),
+                   "GITHUB_ENV": str(tmp / "github_env"), "GITHUB_OUTPUT": str(tmp / "github_output")}
+            self.assertEqual(shutil.which("security", path=env["PATH"]), str(stand_in))
+
+            def run(command, **extra):
+                return subprocess.run(["bash", str(script), command], capture_output=True, text=True, timeout=60,
+                                      env={**env, **extra})
+
+            made = run("api-key", APP_STORE_CONNECT_KEY_ID="FAKEKEY123",
+                       APP_STORE_CONNECT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
+            self.assertEqual(made.returncode, 0, made.stderr)
+            work = runner / "marketplace-signing"
+            key = work / "private_keys" / "AuthKey_FAKEKEY123.p8"
+            self.assertTrue(key.is_file())
+            self.assertEqual((tmp / "github_output").read_text(encoding="utf-8").splitlines(), [f"key_path={key}"])
+            # The key's path is never in the job's environment, where every later step, the archive included, would see it.
+            self.assertFalse((tmp / "github_env").exists())
+            self.assertEqual(oct(key.stat().st_mode & 0o777), "0o600")
+
+            # What setup leaves behind.
+            keychain = runner / "marketplace-signing.keychain-db"
+            keychain.write_text("keychain", encoding="utf-8")
+            (work / "keychain").write_text(f"{keychain}\n", encoding="utf-8")
+            (work / "keychains").write_text(f"{runner}/login.keychain-db\n{keychain}\n", encoding="utf-8")
+            (tmp / "profiles").mkdir()
+            profiles = [tmp / "profiles" / "one.mobileprovision", tmp / "profiles" / "two.mobileprovision"]
+            for profile in profiles:
+                profile.write_text("profile", encoding="utf-8")
+            (work / "installed-profiles").write_text("".join(f"{profile}\n" for profile in profiles), encoding="utf-8")
+            leftovers = [work / "PROVISIONING_PROFILE_APP.plist", runner / "marketplace-signing.xcconfig",
+                         runner / "ExportOptions-marketplace.plist"]
+            for leftover in leftovers:
+                leftover.write_text("generated", encoding="utf-8")
+
+            full = run("teardown")
+            self.assertEqual(full.returncode, 0, full.stderr)
+            self.assertFalse(work.exists())
+            self.assertFalse(key.exists())
+            for gone in [keychain, *profiles, *leftovers]:
+                with self.subTest(gone=gone.name):
+                    self.assertFalse(gone.exists())
+            self.assertEqual((tmp / "security.log").read_text(encoding="utf-8").splitlines(),
+                             [f"list-keychains -d user -s {runner}/login.keychain-db",
+                              f"delete-keychain {keychain}"])
+            # Safe to run again, and before anything was written (the workflow removes the key before the build).
+            self.assertEqual(run("teardown").returncode, 0)
+
+            # The key can be written again after a teardown (the workflow writes it for the upload).
+            again = run("api-key", APP_STORE_CONNECT_KEY_ID="FAKEKEY123",
+                        APP_STORE_CONNECT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertTrue(key.is_file())
+            self.assertEqual(run("teardown").returncode, 0)
+            self.assertFalse(work.exists())
+
+            # The retired command is refused rather than silently doing less.
+            self.assertNotEqual(run("teardown-signing").returncode, 0)
+
+
+PUBLISH_PROCESS_STEPS = [
+    "Checkout",
+    "Refuse to run off main",
+    "Check the version and the app ID",
+    "Write the key for the ADP read",
+    "Read the ADP ID",
+    "Remove the API key",
+    "Upload the call record",
+    "Check the ADP ID",
+    "Ask AltStore to process the ADP",
+]
+PUBLISH_STEPS = [
+    "Refuse to run off main",
+    "Checkout",
+    "Modify git config",
+    "Fetch the ADP",
+    "Publish to AltStore PAL",
+]
+GOOD_ADP_IDS = ["453ead28-2d2b-49d1-a398-5a06ca29186b", "453EAD28-2D2B-49D1-A398-5A06CA29186B"]
+BAD_ADP_IDS = ["", "https://api.altstore.io/adps/453ead28-2d2b-49d1-a398-5a06ca29186b",
+               "453ead28-2d2b-49d1-a398-5a06ca29186b\n", " 453ead28-2d2b-49d1-a398-5a06ca29186b",
+               "453ead28-2d2b-49d1-a398", "453ead28-2d2b-49d1-a398-5a06ca29186b-",
+               "453ead28_2d2b_49d1_a398_5a06ca29186b", "../etc/passwd"]
+GOOD_VERSIONS = ["3.1.0", "3.1", "10.0.12"]
+BAD_VERSIONS = ["", "3", "3.1.0.1", "v3.1.0", "3.1.0\n", " 3.1.0", "3.1.0 ", "3.1.0-beta", "3..1", "../3.1.0",
+                '3.1.0"; echo x']
+# The files that describe how publishing starts (owner decision, 2026-11-30).
+PUBLISH_STATEMENT_FILES = [".github/workflows/publish-pal.yml", ".github/workflows/marketplace-upload.yml",
+                           "actions-tool/pal_publish.py", "actions-tool/asc.py"]
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class PublishWorkflowTests(unittest.TestCase):
+    """publish-pal.yml (20-05, amended 2026-11-21 and 2026-11-30; D-07, D-19, D-21, D-26): dispatched with the version,
+    a ProcessADP job in the protected environment reads the version's ADP ID with the owner's individual key and asks
+    AltStore to process it, and the keyless Publish job puts the unchanged ADP on the release and the PAL source on
+    `main`, pushed with the deploy key, with the permissions from the project's files (owner decision, 20-08)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = WORKFLOWS / "publish-pal.yml"
+        cls.text = cls.path.read_text(encoding="utf-8")
+        cls.document = load(cls.path)
+        cls.env = cls.document.get("env", {})
+        cls.process = cls.document["jobs"]["ProcessADP"]
+        cls.job = cls.document["jobs"]["Publish"]
+        cls.upload = load(WORKFLOWS / "marketplace-upload.yml")
+
+    def run_text(self, job, name):
+        # The workflow's paths are put in; the job's $ADP_ID and $MARKETPLACE_ID are kept, as the shell sees them.
+        return expand(code(step_named(job, name).get("run", "")), self.env)
+
+    def run_step(self, job, name, **env):
+        return subprocess.run(["bash", "-c", step_named(job, name)["run"]], capture_output=True, text=True,
+                              timeout=30, env={"PATH": os.environ.get("PATH", ""), **env})
+
+    def test_it_is_dispatched_by_hand_with_the_version_and_dry_run_only(self):
+        self.assertEqual(self.document["name"], "Publish AltStore PAL")
+        # YAML 1.1 reads the `on` key as true.
+        triggers = self.document.get("on", self.document.get("true"))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        self.assertEqual(triggers["workflow_dispatch"]["inputs"], {
+            "version": {"description": "The version Apple accepted for notarization, such as 3.1.0", "required": True,
+                        "type": "string"},
+            "dry_run": {"description": "Check everything and print the plan, but upload and commit nothing",
+                        "required": False, "type": "boolean", "default": True}})
+        self.assertEqual(list(self.document["jobs"]), ["ProcessADP", "Publish"])
+        for word in ("push:", "pull_request", "schedule:", "release:", "workflow_run", "tags:"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, code(self.text))
+
+    def test_both_jobs_refuse_to_run_off_main(self):
+        for name, job in (("ProcessADP", self.process), ("Publish", self.job)):
+            with self.subTest(job=name):
+                guard = step_named(job, "Refuse to run off main")
+                self.assertEqual(guard["env"], {"REF_TYPE": "${{ github.ref_type }}",
+                                                "REF_NAME": "${{ github.ref_name }}"})
+                run = guard["run"]
+                self.assertIn('"$REF_TYPE" != "branch"', run)
+                self.assertIn('"$REF_NAME" != "main"', run)
+                self.assertEqual(run.count("::error::"), 2)
+                self.assertEqual(run.count("exit 1"), 2)
+        self.assertEqual(step_named(self.process, "Refuse to run off main"),
+                         step_named(self.job, "Refuse to run off main"))
+        self.assertEqual(step_index(self.job, "Refuse to run off main"), 0)
+        guard = step_index(self.process, "Refuse to run off main")
+        self.assertLess(guard, step_index(self.process, "Check the version and the app ID"))
+        self.assertLess(guard, step_index(self.process, "Write the key for the ADP read"))
+
+    def test_the_steps_run_in_order(self):
+        self.assertEqual([step.get("name") for step in self.process["steps"]], PUBLISH_PROCESS_STEPS)
+        self.assertEqual([step.get("name") for step in self.job["steps"]], PUBLISH_STEPS)
+
+    def test_the_version_and_the_app_id_are_checked_before_the_key_is_written(self):
+        name = "Check the version and the app ID"
+        step = step_named(self.process, name)
+        self.assertEqual(step["id"], "version")
+        self.assertEqual(step["env"], {"VERSION": "${{ inputs.version }}"})
+        self.assertNotIn("${{", step["run"])
+        self.assertLess(step_index(self.process, name), step_index(self.process, "Write the key for the ADP read"))
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / "output"
+            for value in GOOD_VERSIONS + BAD_VERSIONS:
+                with self.subTest(version=value):
+                    output.write_text("")
+                    result = self.run_step(self.process, name, VERSION=value, ASC_APP_ID="6448401697",
+                                           GITHUB_OUTPUT=str(output))
+                    if value in GOOD_VERSIONS:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(output.read_text(), f"version={value}\n")
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn("::error::", result.stdout)
+                        self.assertEqual(output.read_text(), "")
+            for app_id in ("", "app-1", "6448401697\n"):
+                with self.subTest(app_id=app_id):
+                    output.write_text("")
+                    result = self.run_step(self.process, name, VERSION="3.1.0", ASC_APP_ID=app_id,
+                                           GITHUB_OUTPUT=str(output))
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("ALTSTORE_PAL_MARKETPLACE_ID", result.stdout)
+                    self.assertEqual(output.read_text(), "")
+        self.assertEqual(re.findall(r"inputs\.(\w+)", json.dumps(self.process)), ["version"])
+        self.assertEqual(re.findall(r"inputs\.(\w+)", json.dumps(self.job)), ["dry_run"])
+        self.assertNotIn("github.event.", self.text)
+
+    def test_only_the_first_job_runs_in_the_protected_environment(self):
+        environment = self.process["environment"]
+        self.assertEqual(environment["name"] if isinstance(environment, dict) else environment, "app-marketplace")
+        self.assertEqual(self.process["permissions"], {"contents": "read"})
+        self.assertEqual(self.process["timeout-minutes"], 15)
+        self.assertNotIn("needs", self.process)
+        self.assertNotIn("if", self.process)
+        checkout = step_named(self.process, "Checkout")
+        self.assertIn("actions/checkout@", checkout["uses"])
+        self.assertEqual(checkout["with"], {"persist-credentials": False})
+        self.assertNotIn("environment", self.job)
+        self.assertEqual(self.job["needs"], "ProcessADP")
+        self.assertNotIn("if", self.job)
+        self.assertEqual(self.job["permissions"], {"contents": "write"})
+        self.assertNotIn("environment", self.document)
+
+    def test_the_key_is_on_disk_only_for_the_adp_read(self):
+        write = step_named(self.process, "Write the key for the ADP read")
+        self.assertEqual(write["id"], "key")
+        self.assertEqual(write["env"], {
+            "APP_STORE_CONNECT_KEY_ID": "${{ secrets.APP_STORE_CONNECT_KEY_ID }}",
+            "APP_STORE_CONNECT_PRIVATE_KEY": "${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}"})
+        self.assertIn('bash "$SIGNING_SCRIPT_PATH" api-key', code(write["run"]))
+        self.assertIn('echo "ASC_CALL_RECORD=$RUNNER_TEMP/asc-calls.jsonl" >> "$GITHUB_ENV"', code(write["run"]))
+        written = step_index(self.process, "Write the key for the ADP read")
+        self.assertEqual(step_index(self.process, "Read the ADP ID"), written + 1)
+        self.assertEqual(step_index(self.process, "Remove the API key"), written + 2)
+        removal = step_named(self.process, "Remove the API key")
+        self.assertEqual(removal["if"], "always()")
+        self.assertNotIn("env", removal)
+        self.assertEqual(code(removal["run"]), 'bash "$SIGNING_SCRIPT_PATH" teardown')
+        for step in self.process["steps"]:
+            with self.subTest(step=step.get("name")):
+                env = step.get("env", {})
+                if step.get("name") == "Read the ADP ID":
+                    self.assertEqual(env["ASC_KEY_PATH"], "${{ steps.key.outputs.key_path }}")
+                else:
+                    self.assertNotIn("ASC_KEY_PATH", env)
+                self.assertNotRegex(step.get("run", ""), r"ASC_KEY_PATH[^\n]*GITHUB_ENV")
+        self.assertNotIn("ASC_KEY_PATH", self.process["env"])
+        with_secrets = [step.get("name") for step in self.process["steps"]
+                        if "secrets." in json.dumps(step.get("env", {}))]
+        self.assertEqual(with_secrets, ["Write the key for the ADP read", "Read the ADP ID"])
+        read = step_named(self.process, "Read the ADP ID")
+        self.assertEqual({name for name, value in read["env"].items() if "secrets." in value},
+                         {"APP_STORE_CONNECT_KEY_ID"})
+        for step in self.process["steps"][written + 3:]:
+            with self.subTest(after_removal=step.get("name")):
+                self.assertNotIn("APP_STORE_CONNECT", json.dumps(step))
+                self.assertNotIn("ASC_KEY_PATH", json.dumps(step))
+
+    def test_the_adp_id_is_read_from_the_version_with_the_apps_apple_id(self):
+        self.assertEqual(self.process["env"], {"ASC_APP_ID": "${{ vars.ALTSTORE_PAL_MARKETPLACE_ID }}",
+                                               "ASC_TOOL_PATH": "./actions-tool/asc.py",
+                                               "SIGNING_SCRIPT_PATH": "./actions-tool/marketplace-signing.sh"})
+        read = step_named(self.process, "Read the ADP ID")
+        self.assertEqual(read["id"], "adp")
+        self.assertEqual(read["env"]["VERSION"], "${{ steps.version.outputs.version }}")
+        run = code(read["run"])
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn('adp_id="$(python3 "$ASC_TOOL_PATH" adp-id --app "$ASC_APP_ID" --version "$VERSION")"', run)
+        self.assertIn('echo "adp_id=$adp_id" >> "$GITHUB_OUTPUT"', run)
+        text = "\n".join(code(step.get("run", "")) for step in self.process["steps"])
+        self.assertEqual(re.findall(r'"\$ASC_TOOL_PATH" ([\w-]+)', text), ["adp-id"])
+        self.assertEqual(self.process["outputs"], {"adp_id": "${{ steps.adp.outputs.adp_id }}",
+                                                   "version": "${{ steps.version.outputs.version }}"})
+
+    def test_the_adp_id_must_be_a_uuid_before_it_reaches_altstore_or_the_publish_job(self):
+        name = "Check the ADP ID"
+        step = step_named(self.process, name)
+        self.assertEqual(step["env"], {"ADP_ID": "${{ steps.adp.outputs.adp_id }}"})
+        self.assertNotIn("${{", step["run"])
+        self.assertLess(step_index(self.process, "Read the ADP ID"), step_index(self.process, name))
+        self.assertLess(step_index(self.process, name), step_index(self.process, "Ask AltStore to process the ADP"))
+        for value in GOOD_ADP_IDS + BAD_ADP_IDS:
+            with self.subTest(adp_id=value):
+                result = self.run_step(self.process, name, ADP_ID=value)
+                if value in GOOD_ADP_IDS:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("::error::", result.stdout)
+        self.assertNotIn(name, [step.get("name") for step in self.job["steps"]])
+
+    def test_altstore_is_asked_to_process_the_adp_without_a_token(self):
+        name = "Ask AltStore to process the ADP"
+        step = step_named(self.process, name)
+        self.assertEqual(self.process["steps"][-1], step)
+        self.assertEqual(step["env"], {"ADP_ID": "${{ steps.adp.outputs.adp_id }}"})
+        self.assertNotIn("if", step)
+        self.assertIn('actions-tool/pal_publish.py" process --adp-id "$ADP_ID"', self.run_text(self.process, name))
+        self.assertNotIn("ALTSTORE_API_URL", self.text)
+        self.assertNotIn("GH_TOKEN", json.dumps(self.process))
+        self.assertNotIn("github.token", json.dumps(self.process))
+        publish_code = "\n".join(code(step.get("run", "")) for step in self.job["steps"])
+        self.assertNotRegex(publish_code, r'pal_publish\.py"?\s+process')
+
+    def test_the_call_record_is_kept_even_when_the_read_fails(self):
+        step = step_named(self.process, "Upload the call record")
+        self.assertIn("actions/upload-artifact@", step["uses"])
+        self.assertEqual(step["if"], "always()")
+        self.assertEqual(step["with"], {"name": "asc-call-record-${{ steps.version.outputs.version }}-publish",
+                                        "path": "${{ runner.temp }}/asc-calls.jsonl", "if-no-files-found": "ignore"})
+        self.assertLess(step_index(self.process, "Read the ADP ID"), step_index(self.process, "Upload the call record"))
+
+    def test_the_publish_job_takes_the_checked_adp_id_and_version_from_the_first_job(self):
+        self.assertEqual(self.job["env"], {"ADP_ID": "${{ needs.ProcessADP.outputs.adp_id }}",
+                                           "VERSION": "${{ needs.ProcessADP.outputs.version }}",
+                                           "MARKETPLACE_ID": "${{ vars.ALTSTORE_PAL_MARKETPLACE_ID }}"})
+
+    def test_the_push_to_main_uses_the_deploy_key(self):
+        # Main's ruleset (pull requests and signed commits, with only the deploy key on its bypass list; checked
+        # 2026-11-21) refuses a push with the job's token.
+        checkout = step_named(self.job, "Checkout")
+        self.assertEqual(checkout["with"], {"ssh-key": "${{ secrets.DEPLOY_KEY }}"})
+        tool = (ROOT / "actions-tool" / "pal_publish.py").read_text(encoding="utf-8")
+        self.assertIn('"push", "origin", "HEAD:refs/heads/main"', tool)
+        self.assertLess(step_index(self.job, "Modify git config"), step_index(self.job, "Publish to AltStore PAL"))
+        self.assertNotIn("DEPLOY_KEY", json.dumps(self.process))
+
+    def test_the_publish_job_holds_no_app_store_connect_key(self):
+        job = json.dumps(self.job)
+        for needle in ("APP_STORE_CONNECT", "asc.py", "ASC_", "app-marketplace", "marketplace-signing",
+                       "SIGNING_SCRIPT_PATH", "xcodebuild"):
+            with self.subTest(needle=needle):
+                self.assertNotIn(needle, job)
+        self.assertEqual(set(re.findall(r"(?:secrets|vars)\.(\w+)", job)),
+                         {"DEPLOY_KEY", "ALTSTORE_PAL_MARKETPLACE_ID"})
+        self.assertEqual(set(re.findall(r"(?:secrets|vars)\.(\w+)", json.dumps(self.process))),
+                         {"APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_PRIVATE_KEY", "ALTSTORE_PAL_MARKETPLACE_ID"})
+        self.assertEqual(self.env, {"PAL_PUBLISH_TOOL_PATH": "./actions-tool/pal_publish.py",
+                                    "RELEASE_NOTES_DIR": "./ReleaseNotes"})
+
+    def test_the_header_lists_its_secrets_and_variable(self):
+        header = "\n".join(line for line in self.text.splitlines() if line.startswith("#"))
+        for needle in ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_PRIVATE_KEY", "DEPLOY_KEY",
+                       "ALTSTORE_PAL_MARKETPLACE_ID", "app-marketplace", "ProcessADP", "D-07", "D-19", "D-21", "D-26"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, header)
+        self.assertNotIn("collaborator", header)
+
+    def test_the_adp_is_fetched_then_published_from_its_own_manifest(self):
+        fetch = self.run_text(self.job, "Fetch the ADP")
+        self.assertIn('actions-tool/pal_publish.py" fetch --adp-id "$ADP_ID"', fetch)
+        self.assertIn("--timeout", fetch)
+        publish = self.run_text(self.job, "Publish to AltStore PAL")
+        for needle in ('actions-tool/pal_publish.py" publish', '--repo "$GITHUB_REPOSITORY"',
+                       '--marketplace-id "$MARKETPLACE_ID"', '--notes-dir "./ReleaseNotes"', "--dry-run"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, publish)
+        self.assertNotIn("--version", publish)
+        self.assertNotIn("--notes ", publish)
+
+    def test_the_permissions_come_from_the_projects_files(self):
+        # Owner decision (20-08): the PAL source lists the project's entitlements and usage descriptions, never
+        # what signing adds. The files publish reads must be the ones the project builds with, and nothing may add
+        # an entitlements file or a usage description outside them.
+        publish = self.run_text(self.job, "Publish to AltStore PAL")
+        project = (ROOT / "EhPanda.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r"--entitlements (\S+)", publish)),
+                         set(re.findall(r"(?<![A-Z_])CODE_SIGN_ENTITLEMENTS = ([^;]+);", project)))
+        self.assertEqual(set(re.findall(r"--info-plist (\S+)", publish)),
+                         set(re.findall(r"(?<![A-Z_])INFOPLIST_FILE = ([^;]+);", project)))
+        overriders = sorted((ROOT / "Config").glob("*.xcconfig"))
+        overriders.append(ROOT / "actions-tool" / "marketplace-signing.sh")
+        for path in [ROOT / "EhPanda.xcodeproj" / "project.pbxproj", *overriders]:
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"INFOPLIST_KEY_\w*UsageDescription")
+        for path in overriders:
+            with self.subTest(path=path.name):
+                self.assertNotIn("CODE_SIGN_ENTITLEMENTS", path.read_text(encoding="utf-8"))
+
+    def test_dry_run_is_passed_through(self):
+        step = step_named(self.job, "Publish to AltStore PAL")
+        self.assertEqual(step["env"]["DRY_RUN"], "${{ inputs.dry_run }}")
+        self.assertRegex(self.run_text(self.job, "Publish to AltStore PAL"), r'"\$DRY_RUN" (==|!=) "?(true|false)"?')
+        self.assertNotIn("dry_run", json.dumps(self.process))
+
+    def test_the_publish_step_runs_in_the_runners_bash_with_and_without_dry_run(self):
+        # The macOS runner's /bin/bash is 3.2, where "${array[@]}" of an empty array under `set -u` stops the step
+        # with "unbound variable" before the tool runs: the 3.1.0 publish with dry_run off failed that way.
+        step = step_named(self.job, "Publish to AltStore PAL")
+        bash = "/bin/bash" if pathlib.Path("/bin/bash").exists() else shutil.which("bash")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory)
+            tool = folder / "pal_publish.py"
+            arguments = folder / "arguments.json"
+            tool.write_text("import json, sys\n"
+                            f"open({str(arguments)!r}, 'w').write(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+            for dry_run, expected in (("false", False), ("true", True)):
+                with self.subTest(dry_run=dry_run):
+                    summary = folder / f"summary-{dry_run}.md"
+                    result = subprocess.run(
+                        [bash, "-e", "-c", step["run"]], capture_output=True, text=True, timeout=30,
+                        env={"PATH": os.environ.get("PATH", ""), "PAL_PUBLISH_TOOL_PATH": str(tool),
+                             "RUNNER_TEMP": str(folder), "GITHUB_REPOSITORY": "EhPanda-Team/EhPanda",
+                             "RELEASE_NOTES_DIR": "./ReleaseNotes", "MARKETPLACE_ID": "1", "ADP_ID": "adp",
+                             "VERSION": "3.1.0", "DRY_RUN": dry_run, "GITHUB_STEP_SUMMARY": str(summary)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    passed = json.loads(arguments.read_text(encoding="utf-8"))
+                    self.assertEqual(passed[0], "publish")
+                    self.assertEqual("--dry-run" in passed, expected)
+                    self.assertIn("dry run" if expected else "published", summary.read_text(encoding="utf-8"))
+
+    def test_gh_gets_the_job_token_only(self):
+        step = step_named(self.job, "Publish to AltStore PAL")
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+        for other in self.job["steps"]:
+            if other is not step:
+                with self.subTest(step=other.get("name")):
+                    self.assertNotIn("GH_TOKEN", json.dumps(other.get("env", {})))
+        for other in self.process["steps"]:
+            with self.subTest(process_step=other.get("name")):
+                self.assertNotIn("GH_TOKEN", json.dumps(other.get("env", {})))
+
+    def test_no_job_builds_signs_or_submits(self):
+        for job_name, job in (("ProcessADP", self.process), ("Publish", self.job)):
+            for step in job["steps"]:
+                run = expand(code(step.get("run", "")), self.env)
+                with self.subTest(job=job_name, step=step.get("name")):
+                    for needle in ("xcodebuild", "package-channel.sh", "check-build-number.sh"):
+                        self.assertNotIn(needle, run)
+                    self.assertNotRegex(run, r"\bgit\s+(tag|push)\b")
+                    self.assertNotRegex(run, r"\bgh\s+release\b")
+                    self.assertNotIn("action-gh-release", step.get("uses", ""))
+                    if job is self.job:
+                        self.assertNotIn("marketplace-signing.sh", run)
+                        self.assertNotIn("asc.py", run)
+        for name in ("DISTRIBUTION_CERTIFICATE", "DISTRIBUTION_CERTIFICATE_PASSWORD", "PROVISIONING_PROFILE_APP",
+                     "PROVISIONING_PROFILE_SHARE_EXTENSION", "APPLE_TEAM_ID"):
+            for job_name, job in (("ProcessADP", self.process), ("Publish", self.job)):
+                with self.subTest(secret=name, job=job_name):
+                    self.assertNotIn(name, json.dumps(job))
+
+    def test_secrets_reach_steps_only_through_env(self):
+        for job_name, job in (("ProcessADP", self.process), ("Publish", self.job)):
+            for step in job["steps"]:
+                with self.subTest(job=job_name, step=step.get("name")):
+                    self.assertNotIn("secrets.", step.get("run", ""))
+                    self.assertNotRegex(step.get("run", ""), r"set -[a-z]*x")
+            with self.subTest(job=job_name):
+                self.assertNotIn("secrets.", json.dumps(job.get("env", {})))
+
+    def test_the_summary_names_the_version_and_the_adp(self):
+        run = self.run_text(self.job, "Publish to AltStore PAL")
+        for needle in ("GITHUB_STEP_SUMMARY", "### AltStore PAL $VERSION: dry run",
+                       "### AltStore PAL $VERSION published", "$ADP_ID", "with version $VERSION and dry_run off"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, run)
+
+    def test_no_workflow_or_tool_says_the_collaborator_shares_the_adp_id(self):
+        for path in PUBLISH_STATEMENT_FILES:
+            text = (ROOT / path).read_text(encoding="utf-8")
+            for phrase in ("collaborator shares", "with the ADP ID"):
+                with self.subTest(path=path, phrase=phrase):
+                    self.assertNotIn(phrase, text)
+                    self.assertNotIn(phrase, prose(text))
+        for name in ("Upload to App Store Connect", "Submit for notarization"):
+            with self.subTest(step=name):
+                self.assertIn("run Publish AltStore PAL with version $VERSION.",
+                              code(step_named(self.upload, name)["run"]))
+        upload_text = (WORKFLOWS / "marketplace-upload.yml").read_text(encoding="utf-8")
+        header = prose("\n".join(line for line in upload_text.splitlines() if line.startswith("#")))
+        self.assertIn("starts publish-pal.yml with the version", header)
+        self.assertIn("the Publish job of publish-pal.yml, which runs in no environment", header)
+        self.assertNotIn("because publish-pal.yml, which runs in no environment", header)
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class CrashReportingWorkflowTests(unittest.TestCase):
+    """Quick task 261123-3wz: each release archive carries the crash reporting DSN, a release without one fails, and
+    the archive's dSYMs go to Sentry (never failing the release) and stay as a run artifact for `--reupload`."""
+
+    # (workflow file, job, its archive path variable, the step that moves the .app out of the archive or exports
+    # it, the dSYMs artifact)
+    RELEASES = (
+        ("deploy.yml", "Deploy", "ARCHIVE_PATH", "Export .ipa files", "EhPanda-dSYMs"),
+        ("marketplace-upload.yml", "AltStorePAL", "PAL_ARCHIVE_PATH", "Export .ipa file", "EhPanda-AltStorePAL-dSYMs"),
+        ("deploy-beta.yml", "Deploy", "ARCHIVE_PATH", "Export .ipa file", "EhPanda-Beta-dSYMs"),
+    )
+    UPLOAD_ENV = {
+        "SENTRY_AUTH_TOKEN": "${{ secrets.SENTRY_AUTH_TOKEN }}",
+        "SENTRY_ORGANIZATION": "${{ vars.SENTRY_ORGANIZATION }}",
+        "SENTRY_PROJECT": "${{ vars.SENTRY_PROJECT }}",
+        "SENTRY_URL": "${{ vars.SENTRY_URL }}",
+    }
+    SENTRY_NAMES = {"SENTRY_DSN", "SENTRY_AUTH_TOKEN", "SENTRY_ORGANIZATION", "SENTRY_PROJECT", "SENTRY_URL"}
+
+    def each_release(self):
+        for name, job_name, archive, export_step, artifact in self.RELEASES:
+            document = load(WORKFLOWS / name)
+            with self.subTest(workflow=name, job=job_name):
+                yield name, document, document["jobs"][job_name], archive, export_step, artifact
+
+    def test_the_archive_gets_the_dsn_as_a_build_setting(self):
+        for _, _, job, _, _, _ in self.each_release():
+            archive = step_named(job, "Xcode archive")
+            self.assertEqual(archive["env"]["SENTRY_DSN"], "${{ secrets.SENTRY_DSN }}")
+            self.assertIn('SENTRY_DSN="$SENTRY_DSN"', archive["run"])
+            self.assertNotIn("secrets.", archive["run"])
+
+    def test_a_release_without_a_dsn_fails(self):
+        for _, _, job, archive, _, _ in self.each_release():
+            names = [step.get("name") for step in steps(job)]
+            self.assertEqual(names.index("Verify crash reporting DSN"), names.index("Verify analytics credentials") + 1)
+            step = step_named(job, "Verify crash reporting DSN")
+            run = code(step["run"])
+            self.assertIn(f"${archive}/Products/Applications/$SCHEME_NAME.app/Info.plist", run)
+            self.assertIn("plutil -extract SentryDSN raw", run)
+            self.assertIn("https://", run)
+            self.assertIn("::error::", run)
+            self.assertIn("SENTRY_DSN", run)
+            self.assertIn("exit 1", run)
+            # The value is never printed, and the step holds no secret (D-02).
+            self.assertNotRegex(run, r"(echo|printf)[^\n]*\$\{?dsn\b")
+            self.assertNotIn("env", step)
+            self.assertNotIn("secrets.", step["run"])
+
+    def test_the_dsyms_are_uploaded_after_every_verification_and_before_the_app_leaves_the_archive(self):
+        for _, _, job, archive, export_step, _ in self.each_release():
+            names = [step.get("name") for step in steps(job)]
+            upload = names.index("Upload dSYMs")
+            for verify in [step_name for step_name in names if step_name and step_name.startswith("Verify")]:
+                self.assertLess(names.index(verify), upload, verify)
+            self.assertLess(upload, names.index(export_step))
+            step = step_named(job, "Upload dSYMs")
+            self.assertEqual(step["env"], self.UPLOAD_ENV)
+            self.assertEqual(code(step["run"]).strip(), f'bash "$UPLOAD_DSYMS_SCRIPT_PATH" "${archive}"')
+            self.assertNotIn("secrets.", step["run"])
+            # The script's exit-0 contract is what keeps the release going: nothing here suppresses an error.
+            self.assertNotIn("continue-on-error", step)
+
+    def test_the_dsyms_are_kept_as_an_artifact_for_a_later_reupload(self):
+        for _, _, job, archive, _, artifact in self.each_release():
+            names = [step.get("name") for step in steps(job)]
+            self.assertEqual(names.index("Keep the dSYMs"), names.index("Upload dSYMs") + 1)
+            step = step_named(job, "Keep the dSYMs")
+            self.assertEqual(step["uses"], "actions/upload-artifact@v7")
+            self.assertEqual(step["with"], {"name": artifact, "path": f"${{{{ env.{archive} }}}}/dSYMs"})
+
+    def test_the_script_is_named_by_the_workflow_env_and_exists(self):
+        for _, document, _, _, _, _ in self.each_release():
+            self.assertEqual(document["env"]["UPLOAD_DSYMS_SCRIPT_PATH"], "./actions-tool/upload-dsyms.sh")
+        self.assertTrue((ROOT / "actions-tool" / "upload-dsyms.sh").is_file())
+
+    def test_only_the_five_documented_names_are_used(self):
+        for name, _, _, _, _, _ in self.each_release():
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            self.assertEqual(set(re.findall(r"SENTRY_\w+", text)), self.SENTRY_NAMES)
+
+    def test_the_dsn_reaches_only_the_archive_and_the_token_only_the_upload(self):
+        for _, _, job, _, _, _ in self.each_release():
+            for step in steps(job):
+                step_name = step.get("name")
+                text = json.dumps(step)
+                if step_name == "Xcode archive":
+                    self.assertIn("SENTRY_DSN", text)
+                else:
+                    self.assertNotIn("secrets.SENTRY_DSN", text, step_name)
+                if step_name == "Upload dSYMs":
+                    self.assertIn("secrets.SENTRY_AUTH_TOKEN", text)
+                else:
+                    self.assertNotIn("SENTRY_AUTH_TOKEN", text, step_name)
+            self.assertNotIn("SENTRY_", json.dumps(job.get("env", {})))
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class GateOffTests(unittest.TestCase):
+    """Phase 19's screenshot check is off in every release workflow since 3.0 (owner decision), and stays available."""
+
+    def test_no_release_workflow_calls_or_reads_the_gate(self):
+        for workflow in RELEASE_WORKFLOWS:
+            text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+            body = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
+            for needle in GATE_MENTIONS:
+                with self.subTest(workflow=workflow, needle=needle):
+                    self.assertNotIn(needle, body)
+            document = load(WORKFLOWS / workflow)
+            for name, job in document["jobs"].items():
+                with self.subTest(workflow=workflow, job=name):
+                    self.assertEqual(job.get("uses"), RELEASE_USES.get((workflow, name)))
+                    self.assertEqual(job.get("needs"), RELEASE_NEEDS.get((workflow, name)))
+                    for step in job.get("steps", []):
+                        self.assertNotIn("require-snapshot-gate", step.get("run", ""))
+
+    def test_each_removal_site_says_why(self):
+        for workflow in RELEASE_WORKFLOWS:
+            with self.subTest(workflow=workflow):
+                self.assertIn("Snapshot gate off since 3.0 (owner decision)",
+                              (WORKFLOWS / workflow).read_text(encoding="utf-8"))
+
+    def test_the_gate_and_its_script_stay_for_pull_requests_and_manual_runs(self):
+        self.assertTrue((ROOT / GATE_SCRIPT).is_file())
+        gate = WORKFLOWS / "snapshot-gate.yml"
+        if gate.exists():
+            job = load(gate)["jobs"]["aggregate"]
+            # A job's check run is named by its `name`, or its ID when it has none.
+            self.assertEqual(job.get("name", "aggregate"), GATE_CHECK)
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class TagOperationTests(unittest.TestCase):
+    def test_no_workflow_runs_a_tag_or_release_command(self):
+        paths = sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))
+        self.assertTrue(paths)
+        for path in paths:
+            for index, step in enumerate(steps(load(path))):
+                run = code(step.get("run", ""))
+                for pattern in FORBIDDEN:
+                    with self.subTest(workflow=path.name, step=step.get("name", index), pattern=pattern):
+                        self.assertIsNone(re.search(pattern, run))
+
+    def test_only_the_release_action_sets_a_tag_name(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for step in steps(load(path)):
+                if "tag_name" in step.get("with", {}):
+                    with self.subTest(workflow=path.name, step=step.get("name")):
+                        self.assertTrue(step["uses"].startswith("softprops/action-gh-release@"))
+
+    def test_the_patterns_catch_what_they_forbid(self):
+        for command in ("git tag 3.0.0", "git push origin --tags", "git push origin :refs/tags/3.0.0",
+                        "git push --delete origin 3.0.0", "gh release delete 3.0.0", "gh release create 3.0.0",
+                        "gh api -X DELETE repos/o/r/git/refs/tags/3.0.0", 'git push -f origin "refs/tags/3.0.0"',
+                        "git push origin HEAD:refs/tags/3.0.0", "gh api repos/o/r/git/refs -f ref=refs/tags/3.0.0 -f sha=x"):
+            with self.subTest(command):
+                self.assertTrue(any(re.search(pattern, command) for pattern in FORBIDDEN))
+        self.assertFalse(any(re.search(pattern, "git push origin HEAD") for pattern in FORBIDDEN))
+
+
+class ActionPinTests(unittest.TestCase):
+    """Owner decision: every action is pinned to its major version tag (`@v8`), never a commit hash."""
+
+    def test_every_action_is_pinned_to_a_major_version(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for ref in re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", path.read_text(encoding="utf-8")):
+                if ref.startswith("./"):
+                    continue
+                with self.subTest(workflow=path.name, uses=ref):
+                    self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@v\d+$")
+
+    def test_the_snapshot_gate_allows_the_versions_the_workflows_use(self):
+        """A version bump that misses the snapshot gate's own allow-list stops the gate before it records anything
+        (run 43284991580: download-artifact went to v8 in the workflows while the list still named v7)."""
+        gate_tests = ROOT / "Scripts/visual/test_snapshot_gate.py"
+        allowed = next(
+            ast.literal_eval(node.value)
+            for node in ast.parse(gate_tests.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "ALLOWED_ACTIONS" for t in node.targets)
+        )
+        used = set()
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            used.update(
+                ref for ref in re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", path.read_text(encoding="utf-8"))
+                if not ref.startswith("./")
+            )
+        used_majors = {}
+        for ref in used:
+            name, _, major = ref.partition("@")
+            used_majors.setdefault(name, set()).add(major)
+        for entry in allowed:
+            name, _, major = entry.partition("@")
+            with self.subTest(allowed=entry):
+                self.assertIn(name, used_majors, "allowed but used by no workflow")
+                self.assertEqual(used_majors[name], {major}, "the workflows use another version")
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class ScriptTestsTests(unittest.TestCase):
+    """lint.yml runs the tests of every script directory on every branch push, found and not listed: a pattern
+    list once left 250 tests of Scripts/visual and the 27 of Scripts/live-check running in no workflow."""
+
+    ROOTS = ("Scripts", "actions-tool")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lint = load(WORKFLOWS / "lint.yml")
+
+    def test_every_directory_with_tests_is_found_not_listed(self):
+        run = code(step_named(self.lint, "Test the scripts")["run"])
+        self.assertIn(f"find {' '.join(self.ROOTS)} -name 'test_*.py' -exec dirname {{}} \\; | sort -u", run)
+        self.assertIn("python3 -m unittest discover -s \"$directory\" -p 'test_*.py' || failed=1", run)
+        self.assertIn('exit "$failed"', run)
+
+    def test_no_test_file_lies_outside_the_roots_the_step_searches(self):
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "test_*.py", "*/test_*.py"],
+                                capture_output=True, text=True, check=True).stdout.split()
+        self.assertGreater(len(listed), 30)
+        for path in listed:
+            self.assertIn(path.split("/")[0], self.ROOTS, f"{path} is run by no workflow")
+
+    def test_the_cookie_logging_audit_runs_after_its_own_fixtures(self):
+        run = code(step_named(self.lint, "Check that no cookie is logged in the clear")["run"]).split()
+        self.assertEqual(run, ["Scripts/Tests/check-cookie-logging-tests.sh", "Scripts/check-cookie-logging.sh"])
+
+    def test_it_runs_on_every_branch_push_like_the_tests(self):
+        self.assertEqual(self.lint.get("on", self.lint.get(True, self.lint.get("true"))),
+                         {"push": {"branches": ["**"]}, "workflow_dispatch": None})
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class UITestsWorkflowTests(unittest.TestCase):
+    """ui-tests.yml: the UI tests every night and by hand, on the iPhone and the iPad, reporting and blocking
+    nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = WORKFLOWS / "ui-tests.yml"
+        cls.document = load(cls.path)
+        cls.text = code(cls.path.read_text(encoding="utf-8"))
+
+    def test_it_starts_at_night_by_hand_and_on_its_trial_branch(self):
+        triggers = self.document.get("on", self.document.get(True, self.document.get("true")))
+        self.assertEqual(set(triggers), {"schedule", "workflow_dispatch", "push"})
+        self.assertEqual(len(triggers["schedule"]), 1)
+        self.assertRegex(triggers["schedule"][0]["cron"], r"^\d+ \d+ \* \* \*$")
+        self.assertEqual(triggers["push"], {"branches": ["ci/ui-tests"]})
+
+    def test_each_device_runs_its_own_plan_and_accounts_for_its_skips(self):
+        self.assertEqual(self.document["jobs"]["run"]["strategy"]["matrix"]["include"], [
+            {"family": "iphone", "plan": "UITests",
+             "accounting": "--elsewhere UITests-iPad.xctestplan --local-only Scripts/ui-tests/local-only.json"},
+            {"family": "ipad", "plan": "UITests-iPad", "accounting": "--expect UITests-iPad.xctestplan"},
+        ])
+        for word in self.document["jobs"]["run"]["strategy"]["matrix"]["include"][0]["accounting"].split():
+            if not word.startswith("--"):
+                self.assertTrue((ROOT / word).is_file(), word)
+
+    def test_both_plans_are_built_once_and_run_without_building(self):
+        build = code(step_named(self.document, "Build for testing")["run"])
+        self.assertIn("for plan in UITests UITests-iPad; do", build)
+        self.assertIn('-testPlan "$plan"', build)
+        run = code(step_named(self.document, "Run the UI tests")["run"])
+        self.assertIn("xcodebuild test-without-building", run)
+        self.assertIn('-xctestrun "$XCTESTRUN"', run)
+        create = code(step_named(self.document, "Create the simulator")["run"])
+        self.assertIn('-name "${SCHEME_NAME}_${PLAN}_*.xctestrun"', create)
+        # `find` succeeds when it finds nothing, so the step says that the plan's file is missing.
+        self.assertIn('[ -n "$xctestrun" ] || {', create)
+
+    def test_nothing_caps_parallel_testing(self):
+        # Tests run in parallel unless the owner approved a serial run for the invocation concerned (AGENTS.md).
+        for flag in ("-parallel-testing-enabled", "-parallel-testing-worker-count",
+                     "-maximum-parallel-testing-workers", "-disable-concurrent-destination-testing"):
+            self.assertNotIn(flag, self.text)
+
+    def test_a_lost_run_is_made_once_more_and_a_failed_one_is_not(self):
+        run = code(step_named(self.document, "Run the UI tests")["run"])
+        self.assertEqual(run.count("attempt 1 || status=$?"), 1)
+        self.assertEqual(run.count("attempt 2 || status=$?"), 1)
+        self.assertIn('snapshot_infra.py --status "$status" "$RUNNER_TEMP/ui/xcodebuild-1.log"', run)
+        self.assertLess(run.index("snapshot_infra.py --status"), run.index("attempt 2 || status=$?"))
+
+    def test_the_report_is_made_after_a_failed_run_too_and_can_fail_the_job(self):
+        report = step_named(self.document, "Report")
+        self.assertIn("always()", report["if"])
+        run = code(report["run"])
+        self.assertIn("python3 Scripts/ui-tests/report.py", run)
+        # The summary's copy ends the pipeline, and a pipeline's status is its last command's unless told otherwise.
+        self.assertLess(run.index("set -euo pipefail"), run.index('| tee -a "$GITHUB_STEP_SUMMARY"'))
+        self.assertNotIn("|| true", run)
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_it_reads_the_repository_and_nothing_else(self):
+        self.assertEqual(self.document["permissions"], {})
+        for name, job in self.document["jobs"].items():
+            with self.subTest(job=name):
+                self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", self.text)
+
+    def test_no_other_workflow_waits_for_it(self):
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            if path.name != "ui-tests.yml":
+                with self.subTest(workflow=path.name):
+                    self.assertNotIn("ui-tests.yml", code(path.read_text(encoding="utf-8")))
+
+
+@unittest.skipUnless(RUBY, "ruby is not installed")
+class DependencyChangesTests(unittest.TestCase):
+    """dependencies.yml writes what changed between the lockfiles into its pull request's body
+    (actions-tool/dependency_changes.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.document = load(WORKFLOWS / "dependencies.yml")
+        cls.steps = steps(cls.document)
+        cls.describe = step_named(cls.document, "Describe what changed")
+        cls.run_lines = code(cls.describe["run"])
+
+    def test_the_body_compares_the_base_lockfile_with_the_resolved_one(self):
+        self.assertIn('git show HEAD:AppPackage/Package.resolved > "$RUNNER_TEMP/Package.resolved.before"',
+                      self.run_lines)
+        self.assertIn('python3 actions-tool/dependency_changes.py --xcode "$(xcodebuild -version)"', self.run_lines)
+        self.assertIn('"$RUNNER_TEMP/Package.resolved.before" AppPackage/Package.resolved', self.run_lines)
+        self.assertTrue((ROOT / "actions-tool" / "dependency_changes.py").is_file())
+
+    def test_a_tool_that_fails_fails_the_step(self):
+        # The body is piped into its file, and a pipeline's status is its last command's unless told otherwise.
+        self.assertLess(self.run_lines.index("set -euo pipefail"), self.run_lines.index("| tee"))
+
+    def test_the_body_is_written_outside_the_checkout(self):
+        # create-pull-request commits every file it finds in the checkout.
+        written = re.findall(r'(?:>|tee) "([^"]+)"', self.run_lines)
+        self.assertEqual(len(written), 2)
+        for path in written:
+            self.assertTrue(path.startswith("$RUNNER_TEMP/"), path)
+
+    def test_the_pull_request_takes_that_body(self):
+        create = [step for step in self.steps if step.get("uses", "").startswith("peter-evans/create-pull-request@")]
+        self.assertEqual(len(create), 1)
+        self.assertEqual(create[0]["with"]["body-path"], "${{ runner.temp }}/dependency-changes.md")
+        self.assertNotIn("body", create[0]["with"])
+        self.assertIn('| tee "$RUNNER_TEMP/dependency-changes.md"', self.run_lines)
+        # Written when, and only when, the pull request is made, and before it.
+        self.assertEqual(self.describe["if"], create[0]["if"])
+        self.assertLess(self.steps.index(self.describe), self.steps.index(create[0]))
+
+
+class NoTestRetryTests(unittest.TestCase):
+    """No workflow runs a test a second time. A test that passes on its retry is a flaky test, and the retry hides
+    it: until 2026-11-16 the UI test plans ran a failing test up to three times and the screenshot check's policy
+    job twice, and three of that job's four passing runs passed by it. The plans' side of this is
+    Scripts/ui-tests/test_report.py."""
+
+    FLAGS = ("-retry-tests-on-failure", "-test-iterations", "-run-tests-until-failure", "-test-repetition")
+
+    def test_no_workflow_passes_a_repetition_flag(self):
+        paths = sorted(WORKFLOWS.glob("*.y*ml"))
+        self.assertGreater(len(paths), 5)
+        for path in paths:
+            text = code(path.read_text(encoding="utf-8"))
+            for flag in self.FLAGS:
+                with self.subTest(workflow=path.name, flag=flag):
+                    self.assertNotIn(flag, text)
+
+    def test_the_scripts_the_workflows_run_pass_none_either(self):
+        scripts = [path for folder in ("Scripts", "actions-tool") for path in sorted((ROOT / folder).rglob("*.sh"))]
+        self.assertGreater(len(scripts), 3)
+        for path in scripts:
+            text = code(path.read_text(encoding="utf-8"))
+            for flag in self.FLAGS:
+                with self.subTest(script=path.name, flag=flag):
+                    self.assertNotIn(flag, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

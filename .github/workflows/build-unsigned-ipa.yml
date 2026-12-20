@@ -1,0 +1,73 @@
+name: Build unsigned IPA
+
+# Manual only: fork owners can build a patched source tree and hand the unsigned IPA to a
+# signing tool. No signing identity, team or repository secret is involved.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # This is the label the repository's own Xcode 27 jobs use. A fork whose hosted-runner
+    # label differs can replace it with the macOS runner that provides Xcode 27.
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build Rust image pipeline XCFramework
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash Scripts/build-rust-core-ios.sh
+
+      - name: Install iOS 27 Platform
+        uses: nick-fields/retry@v4
+        with:
+          retry_on: error
+          max_attempts: 10
+          timeout_minutes: 999
+          command: xcodebuild -downloadPlatform iOS
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Archive unsigned app
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project EhPanda.xcodeproj \
+            -scheme EhPanda \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/EhPanda.xcarchive" \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGN_ENTITLEMENTS= \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            GCC_OPTIMIZATION_LEVEL=s \
+            SWIFT_OPTIMIZATION_LEVEL=-O
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/EhPanda.xcarchive/Products/Applications/EhPanda.app"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          ditto "$app" "$RUNNER_TEMP/Payload/EhPanda.app"
+          (cd "$RUNNER_TEMP" && zip -qry EhPanda-unsigned.ipa Payload)
+          ls -lh "$RUNNER_TEMP/EhPanda-unsigned.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: EhPanda-unsigned-ipa
+          path: ${{ runner.temp }}/EhPanda-unsigned.ipa

@@ -1,0 +1,4 @@
+module EhPandaCore {
+    header "ehpanda.h"
+    export *
+}

@@ -1,0 +1,20 @@
+[package]
+name = "ehpanda-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lib]
+name = "ehpanda_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ehpanda-core = { path = "../ehpanda-core" }
+ehpanda-image = { path = "../ehpanda-image" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true

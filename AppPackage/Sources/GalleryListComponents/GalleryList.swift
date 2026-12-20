@@ -1,0 +1,443 @@
+import AppComponents
+public import AppModels
+import AppTools
+import AutomationIdentifiers
+import CasePathsCore
+import Resources
+public import SwiftUI
+
+public struct GalleryList: View {
+    @AccessibilityFocusState private var localFocusedGalleryID: String?
+    @State private var localScrollPositionID: String?
+    /// The notice's bottom edge in the list's frame, measured only while the error view shows; `nil` until the
+    /// notice has been laid out, and again once the list no longer fails.
+    @State private var noticeBottom: CGFloat?
+    /// Whether the error view gave up waiting for the notice's measure: a list scrolled far down when it failed has
+    /// not built the notice's row, and the view is then drawn over the whole list.
+    @State private var noticeUnmeasured = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    private let externalScrollPositionID: Binding<String?>?
+    private let galleryFocus: AccessibilityFocusState<String?>.Binding?
+
+    private let galleries: [Gallery]
+    private let downloadBadges: [String: DownloadBadge]
+    private let pageNumber: PageNumber?
+    private let loadingState: LoadingState
+    private let footerLoadingState: LoadingState
+    private let notice: LocalizedStringResource?
+    private let fetchAction: (() -> Void)?
+    private let fetchMoreAction: (() -> Void)?
+    private let navigateAction: ((Gallery) -> Void)?
+    private let readAction: ((Gallery) -> Void)?
+    private let translateAction: ((String) -> TagTranslationLookup)?
+    private let displayMode: GalleryListDisplayMode
+    private let showsGridRating: Bool
+
+    public init(
+        displayMode: GalleryListDisplayMode,
+        showsGridRating: Bool = true,
+        galleries: [Gallery], pageNumber: PageNumber?,
+        loadingState: LoadingState, footerLoadingState: LoadingState,
+        notice: LocalizedStringResource? = nil,
+        fetchAction: (() -> Void)? = nil,
+        fetchMoreAction: (() -> Void)? = nil,
+        navigateAction: ((Gallery) -> Void)? = nil,
+        readAction: ((Gallery) -> Void)? = nil,
+        translateAction: ((String) -> TagTranslationLookup)? = nil,
+        downloadBadges: [String: DownloadBadge] = [:],
+        galleryFocus: AccessibilityFocusState<String?>.Binding? = nil,
+        scrollPositionID: Binding<String?>? = nil
+    ) {
+        self.galleries = galleries
+        self.downloadBadges = downloadBadges
+        self.pageNumber = pageNumber
+        self.loadingState = loadingState
+        self.footerLoadingState = footerLoadingState
+        self.displayMode = displayMode
+        self.showsGridRating = showsGridRating
+        self.notice = notice
+        self.fetchAction = fetchAction
+        self.fetchMoreAction = fetchMoreAction
+        self.navigateAction = navigateAction
+        self.readAction = readAction
+        self.translateAction = translateAction
+        self.galleryFocus = galleryFocus
+        externalScrollPositionID = scrollPositionID
+    }
+
+    public var body: some View {
+        let focusedGalleryID = galleryFocus ?? $localFocusedGalleryID
+        let scrollPosition = externalScrollPositionID ?? $localScrollPositionID
+        let measuredNoticeBottom = notice != nil && loadingState.is(\.failed) ? $noticeBottom : nil
+        VStack(spacing: 0) {
+            switch displayMode {
+            case .row:
+                DetailList(
+                    galleries: galleries,
+                    pageNumber: pageNumber,
+                    footerLoadingState: footerLoadingState,
+                    notice: notice,
+                    noticeBottom: measuredNoticeBottom,
+                    fetchMoreAction: fetchMoreAction,
+                    navigateAction: navigateAction,
+                    readAction: readAction,
+                    translateAction: translateAction,
+                    downloadBadges: downloadBadges,
+                    galleryFocus: focusedGalleryID,
+                    scrollPositionID: scrollPosition
+                )
+            case .grid:
+                GridList(
+                    showsRating: showsGridRating,
+                    galleries: galleries,
+                    pageNumber: pageNumber,
+                    footerLoadingState: footerLoadingState,
+                    notice: notice,
+                    noticeBottom: measuredNoticeBottom,
+                    fetchMoreAction: fetchMoreAction,
+                    navigateAction: navigateAction,
+                    readAction: readAction,
+                    translateAction: translateAction,
+                    downloadBadges: downloadBadges,
+                    galleryFocus: focusedGalleryID,
+                    scrollPositionID: scrollPosition
+                )
+            }
+        }
+        .overlay {
+            LoadingView()
+                .animation(.default) {
+                    $0.visible(loadingState == .loading)
+                }
+        }
+        // VoiceOver reads the list, and with it the notice, before the error over it.
+        .accessibilitySortPriority(notice == nil ? 0 : 1)
+        .coordinateSpace(.galleryList)
+        // The error view is on the page only while the list has failed, and fades as it comes and goes. Kept there
+        // at opacity 0 it still took part in layout, and a `ContentUnavailableView` that gets less height than it
+        // needs becomes a scroll view: wherever the keyboard left that little room, a second, invisible scroll
+        // view lay over the list, and a list whose search field became active while it was there missed the top
+        // spacing the system gives it (`GalleryListErrorViewTests`).
+        .overlay {
+            if let error = loadingState.failed {
+                errorView(error)
+                    .transition(.opacity.animation(.default))
+            }
+        }
+        // The notice's measure and the wait for it are layout state of this view, not reducer state, and the
+        // wait must end the moment the list stops failing or loses its notice: keyed on that, `.task(id:)`
+        // cancels it then. `.onChange` with an unstructured `Task` would leave a stale wait that marks a later
+        // failure's notice unmeasured.
+        // swiftlint:disable:next lifecycle_modifiers
+        .task(id: notice != nil && loadingState.is(\.failed)) {
+            noticeUnmeasured = false
+            guard notice != nil, loadingState.is(\.failed) else {
+                noticeBottom = nil
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            noticeUnmeasured = noticeBottom == nil
+        }
+        .refreshable { fetchAction?() }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .onChange(of: galleries.map(\.id), initial: true) { previousIDs, ids in
+            scrollPosition.wrappedValue = GalleryScrollAnchor.retaining(
+                scrollPosition.wrappedValue, previousIDs: previousIDs, currentIDs: ids
+            )
+        }
+    }
+
+    /// The error view, centred in the list as before. A list with a notice keeps the notice clear: at the largest
+    /// text sizes the centred view covered History's notice (`history-empty`, iPhone accessibility5), so there it
+    /// is centred below the notice instead, and scrolls when it is taller than that space.
+    ///
+    /// The view below the notice is drawn whole where it fits. Where it does not at accessibility text sizes, it leaves
+    /// its symbol out before it scrolls: iPhone at accessibility5 in landscape has room there for the symbol only,
+    /// which was all the scrolling view showed, and the title, the text and Retry matter more. At other sizes it
+    /// scrolls as before. The scrolling view is inside the page's `refreshable`, so a pull on it refreshes the list as
+    /// a pull on the list does. Until the notice has been measured the view is not drawn, so it never shows for a
+    /// frame over the notice; a notice that is not measured within a quarter of a second is not on screen, and the
+    /// view is drawn over the whole list.
+    @ViewBuilder private func errorView(_ error: AppError) -> some View {
+        if notice == nil {
+            ErrorView(error: error, action: fetchAction)
+        } else {
+            let whole = ErrorView(error: error, action: fetchAction)
+            NoticeClearingLayout(noticeBottom: noticeBottom ?? 0) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    let compact = ErrorView(error: error, showsSymbol: false, action: fetchAction)
+                    ViewThatFits(in: .vertical) {
+                        whole
+                        compact
+                        ScrollView { compact }
+                    }
+                } else {
+                    ViewThatFits(in: .vertical) {
+                        whole
+                        ScrollView { whole }
+                    }
+                }
+            }
+            .opacity(noticeBottom == nil && !noticeUnmeasured ? 0 : 1)
+        }
+    }
+}
+
+extension CoordinateSpaceProtocol where Self == NamedCoordinateSpace {
+    fileprivate static var galleryList: NamedCoordinateSpace { .named("GalleryList") }
+}
+
+/// Places its one view over the whole list, as an overlay does, unless the view's content, centred there, would
+/// reach above `noticeBottom`; then it gets only the space below the notice.
+private struct NoticeClearingLayout: Layout {
+    let noticeBottom: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let view = subviews.first else { return }
+        let contentHeight = view.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+        let clearance = min(max(noticeBottom, 0), bounds.height)
+        guard (bounds.height - contentHeight) / 2 < clearance else {
+            view.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+            return
+        }
+        view.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY + clearance),
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height - clearance)
+        )
+    }
+}
+
+/// Reports the notice's bottom edge in the list's frame to `bottom`, or nothing while `bottom` is `nil`, so a
+/// scrolling list does not update its parent on every frame.
+private struct NoticeBottomReporter: ViewModifier {
+    let bottom: Binding<CGFloat?>?
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGFloat?.self) { geometry in
+            bottom == nil ? nil : geometry.frame(in: .galleryList).maxY
+        } action: { value in
+            if let value {
+                bottom?.wrappedValue = value
+            }
+        }
+    }
+}
+// MARK: DetailList
+private struct DetailList: View {
+    @Binding private var scrollPositionID: String?
+    private let galleryFocus: AccessibilityFocusState<String?>.Binding
+    private let galleries: [Gallery]
+    private let downloadBadges: [String: DownloadBadge]
+    private let pageNumber: PageNumber?
+    private let footerLoadingState: LoadingState
+    private let notice: LocalizedStringResource?
+    private let noticeBottom: Binding<CGFloat?>?
+    private let fetchMoreAction: (() -> Void)?
+    private let navigateAction: ((Gallery) -> Void)?
+    private let readAction: ((Gallery) -> Void)?
+    private let translateAction: ((String) -> TagTranslationLookup)?
+
+    init(
+        galleries: [Gallery], pageNumber: PageNumber?,
+        footerLoadingState: LoadingState, notice: LocalizedStringResource? = nil,
+        noticeBottom: Binding<CGFloat?>? = nil,
+        fetchMoreAction: (() -> Void)?,
+        navigateAction: ((Gallery) -> Void)? = nil,
+        readAction: ((Gallery) -> Void)? = nil,
+        translateAction: ((String) -> TagTranslationLookup)? = nil,
+        downloadBadges: [String: DownloadBadge] = [:],
+        galleryFocus: AccessibilityFocusState<String?>.Binding,
+        scrollPositionID: Binding<String?>
+    ) {
+        _scrollPositionID = scrollPositionID
+        self.galleries = galleries
+        self.downloadBadges = downloadBadges
+        self.pageNumber = pageNumber
+        self.footerLoadingState = footerLoadingState
+        self.notice = notice
+        self.noticeBottom = noticeBottom
+        self.fetchMoreAction = fetchMoreAction
+        self.navigateAction = navigateAction
+        self.readAction = readAction
+        self.translateAction = translateAction
+        self.galleryFocus = galleryFocus
+    }
+
+    private func shouldShowFooter(gallery: Gallery) -> Bool {
+        guard let pageNumber = pageNumber else { return false }
+
+        let isLastGallery = gallery == galleries.last
+        let isPageNumberValid = pageNumber.hasNextPage()
+        let isLoadingStateIdle = footerLoadingState == .idle
+
+        return isLastGallery && isPageNumberValid && !isLoadingStateIdle
+    }
+
+    var body: some View {
+        GalleryAnchoredList(anchorID: $scrollPositionID, ids: galleries.map(\.id)) {
+            if let notice {
+                ListNoticeView(notice: notice)
+                    .modifier(NoticeBottomReporter(bottom: noticeBottom))
+            }
+
+            ForEach(galleries) { gallery in
+                Button {
+                    navigateAction?(gallery)
+                } label: {
+                    GalleryDetailCell(
+                        gallery: gallery,
+                        translateAction: translateAction,
+                        downloadBadge: downloadBadges[gallery.gid]
+                    )
+                }
+                .id(gallery.id)
+                .foregroundStyle(.primary)
+                .modifier(GalleryReadInteraction(
+                    detailAction: { navigateAction?(gallery) },
+                    readAction: readAction.map { action in { action(gallery) } }
+                ))
+                .contextMenu {
+                    if let readAction {
+                        Button(.RLocalizable.read) { readAction(gallery) }
+                    }
+                }
+                .accessibilityIdentifier(AccessibilityIdentifiers.galleryListItem(id: gallery.id))
+                .accessibilityFocused(galleryFocus, equals: gallery.id)
+                .galleryRowAnchor(gallery.id)
+                // Fetch-more fires when the trailing row actually becomes visible in the scroll
+                // container. Reducer loading guards make repeated visibility callbacks harmless.
+                .onScrollVisibilityChange(threshold: 0.1) { isVisible in
+                    if isVisible, gallery == galleries.last {
+                        fetchMoreAction?()
+                    }
+                }
+                .cellRowHover()
+                if shouldShowFooter(gallery: gallery) {
+                    FetchMoreFooter(loadingState: footerLoadingState, retryAction: fetchMoreAction)
+                        .cellRowHover()
+                        // The footer hides its retry button by opacity, and a hidden control does not light.
+                        .hoverEffectDisabled(!footerLoadingState.is(\.failed))
+                }
+            }
+        }
+    }
+}
+// MARK: GridList
+private struct GridList: View {
+    @Binding private var scrollPositionID: String?
+    @ScaledMetric(relativeTo: .callout) private var minCellWidth: CGFloat = 180
+    /// The gap between grid rows, and the space above and below the notice. The notice is the grid's header, not a
+    /// caption of the first covers, so the grid's own row gap sets it off on both sides (owner decision,
+    /// 2026-11-21). A fixed 16 at every text size, like the row gap it matches, so not a `@ScaledMetric`.
+    private static let rowSpacing: CGFloat = 16
+    private let galleryFocus: AccessibilityFocusState<String?>.Binding
+
+    private let galleries: [Gallery]
+    private let showsRating: Bool
+    private let downloadBadges: [String: DownloadBadge]
+    private let pageNumber: PageNumber?
+    private let footerLoadingState: LoadingState
+    private let notice: LocalizedStringResource?
+    private let noticeBottom: Binding<CGFloat?>?
+    private let fetchMoreAction: (() -> Void)?
+    private let navigateAction: ((Gallery) -> Void)?
+    private let readAction: ((Gallery) -> Void)?
+    private let translateAction: ((String) -> TagTranslationLookup)?
+
+    init(
+        showsRating: Bool,
+        galleries: [Gallery], pageNumber: PageNumber?,
+        footerLoadingState: LoadingState, notice: LocalizedStringResource? = nil,
+        noticeBottom: Binding<CGFloat?>? = nil,
+        fetchMoreAction: (() -> Void)?,
+        navigateAction: ((Gallery) -> Void)? = nil,
+        readAction: ((Gallery) -> Void)? = nil,
+        translateAction: ((String) -> TagTranslationLookup)? = nil,
+        downloadBadges: [String: DownloadBadge] = [:],
+        galleryFocus: AccessibilityFocusState<String?>.Binding,
+        scrollPositionID: Binding<String?>
+    ) {
+        _scrollPositionID = scrollPositionID
+        self.galleries = galleries
+        self.showsRating = showsRating
+        self.downloadBadges = downloadBadges
+        self.pageNumber = pageNumber
+        self.footerLoadingState = footerLoadingState
+        self.notice = notice
+        self.noticeBottom = noticeBottom
+        self.fetchMoreAction = fetchMoreAction
+        self.navigateAction = navigateAction
+        self.readAction = readAction
+        self.translateAction = translateAction
+        self.galleryFocus = galleryFocus
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: Self.rowSpacing) {
+                if let notice {
+                    ListNoticeView(notice: notice)
+                        .padding(.horizontal)
+                        .modifier(NoticeBottomReporter(bottom: noticeBottom))
+                        // After the reporter, so the bottom it reports stays the label's own.
+                        .padding(.top, Self.rowSpacing)
+                }
+                grid
+            }
+            if let pageNumber, pageNumber.hasNextPage() {
+                FetchMoreFooter(loadingState: footerLoadingState, retryAction: fetchMoreAction)
+                    .interactiveHover(.highlight, in: .rect(cornerRadius: 15))
+                    // The footer hides its retry button by opacity, and a hidden control does not light.
+                    .hoverEffectDisabled(!footerLoadingState.is(\.failed))
+                    // In line with the tiles, whose corners the highlight shares.
+                    .padding(.horizontal)
+            }
+        }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .scrollPosition(id: $scrollPositionID, anchor: .top)
+    }
+
+    private var grid: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: minCellWidth), spacing: 12, alignment: .top)],
+            spacing: Self.rowSpacing
+        ) {
+            ForEach(galleries) { gallery in
+                Button {
+                    navigateAction?(gallery)
+                } label: {
+                    GalleryThumbnailCell(
+                        gallery: gallery,
+                        translateAction: translateAction,
+                        downloadBadge: downloadBadges[gallery.gid],
+                        showsRating: showsRating
+                    )
+                    .tint(.primary)
+                    .multilineTextAlignment(.leading)
+                }
+                .buttonStyle(.borderless)
+                .modifier(GalleryReadInteraction(
+                    detailAction: { navigateAction?(gallery) },
+                    readAction: readAction.map { action in { action(gallery) } }
+                ))
+                .interactiveHover(.lift, in: .rect(cornerRadius: 15))
+                .accessibilityIdentifier(AccessibilityIdentifiers.galleryListItem(id: gallery.id))
+                .accessibilityFocused(galleryFocus, equals: gallery.id)
+                .onScrollVisibilityChange(threshold: 0.1) { isVisible in
+                    guard isVisible, gallery == galleries.last else { return }
+                    fetchMoreAction?()
+                }
+            }
+        }
+        .scrollTargetLayout()
+        .padding(.horizontal)
+    }
+}
