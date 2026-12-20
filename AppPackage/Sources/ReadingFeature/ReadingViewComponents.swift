@@ -70,7 +70,7 @@ struct HorizontalImageStack: View {
 
     init(
         index: Int, slot: PageSlot, isActive: Bool, backgroundColor: Color,
-        config: ImageStackConfig, imageURLs: [Int: URL], pageURLs: [Int: URL],
+        config: ImageStackConfig, imageURLs: [Int: URL], pageURLs: [Int: URL] = [:],
         originalImageURLs: [Int: URL],
         pageSizes: [Int: KnownPageSize], loadingStates: [Int: LoadingState], enablesLiveText: Bool,
         liveTextGroups: [Int: [LiveTextGroup]], focusedLiveTextGroup: LiveTextGroup?,
@@ -262,7 +262,7 @@ struct ImageContainer: View {
 
     /// - Parameter pageSize: The page's size in pixels as far as the reader knows it, `nil` when it knows none.
     init(
-        index: Int, imageURL: URL?, pageURL: URL?,
+        index: Int, imageURL: URL?, pageURL: URL? = nil,
         pageSize: PagePixelSize?,
         loadingState: LoadingState,
         slot: PageSlot,
