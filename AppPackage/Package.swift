@@ -213,7 +213,7 @@ extension PackageDescription.Target {
         dependencies: [Module.Dependency] = .init(),
         resources: [Resource]? = nil,
         swiftSettings: [PackageDescription.SwiftSetting]? = sharedSwiftSettings,
-        linkerSettings: [PackageDescription.LinkSetting]? = nil,
+        linkerSettings: [PackageDescription.LinkerSetting]? = nil,
         plugins: [PackageDescription.Target.PluginUsage] = swiftLintPlugins
     ) -> PackageDescription.Target {
         target(
