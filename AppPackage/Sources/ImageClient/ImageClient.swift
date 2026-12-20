@@ -229,8 +229,11 @@ private enum RustReaderImageDownloader {
         guard let pointer else { return .failure(.webImageFailed) }
         let text = String(cString: pointer)
         ehpanda_free_string(pointer)
-        guard let data = text.data(using: .utf8),
-              let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+        guard let data = text.data(using: .utf8) else { return .failure(.parseFailed) }
+        let reply: Reply
+        do {
+            reply = try JSONDecoder().decode(Reply.self, from: data)
+        } catch {
             return .failure(.parseFailed)
         }
         guard reply.ok, let path = reply.path,
