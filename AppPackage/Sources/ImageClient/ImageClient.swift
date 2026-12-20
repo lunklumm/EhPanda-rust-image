@@ -252,15 +252,21 @@ private final class ReaderImageAssetMemoryCache: Sendable {
     }
 
     func value(for url: URL) -> ImageClient.ImageAsset? {
-        state.withLock { $0.entries[key(for: url)] }
+        state.withLock { state in
+            state.entries[key(for: url)]
+        }
     }
 
     func store(_ asset: ImageClient.ImageAsset, for url: URL) {
-        state.withLock { $0.entries[key(for: url)] = asset }
+        state.withLock { state in
+            state.entries[key(for: url)] = asset
+        }
     }
 
     func removeAll() {
-        state.withLock { $0.entries.removeAll() }
+        state.withLock { state in
+            state.entries.removeAll()
+        }
     }
 
     private func key(for url: URL) -> String {
