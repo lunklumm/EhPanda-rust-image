@@ -36,6 +36,37 @@
   - Artifact：`EhPanda-unsigned-ipa`（id `17362198840`，23,263,108 字节 zip）
 - 未完成/限制：本机 Windows 无 Xcode/真机，未做真机运行验证；IPA 未签名；MPV 过期地址由 Swift 原有逻辑处理（Rust 仅做重试与校验）。
 
+## iPhone 反馈后的修复（第二次）
+
+首版 IPA 在 iPhone 上出现“滑走再划回已加载的图片会重新加载、速度没有变化”，
+复查后确认了两个实际问题，并做了针对性修复：
+
+- **每次重新出现都会清空已加载状态并重新取图**：`ByteRoutedReaderImage.load()` 每次
+  `.task(id:)` 重新执行时先执行 `loaded = nil`，即使 Swift `DataCache` 命中也要重新读盘、
+  重新解码，大图会有明显占位/重载感。
+  - 新增 `ReaderImageAssetMemoryCache`（`Mutex` 保护、`Sendable`），按稳定图片键保存
+    `ImageAsset`（同时覆盖 keystamp 变化）；按解码位图与原始数据计费，上限
+    `min(物理内存/12, 384MB)` 且最多 40 张。
+  - `fetchReaderImageAsset` 先命中会话内存缓存，未命中时才走 DataCache/Rust；成功后在
+    返回前缓存。静态图片额外执行 `UIImage.preparingForDisplay()`，在后台线程完成解码准备。
+  - `ByteRoutedReaderImage` 初始化时若内存缓存已有该页则直接以已解码图片起步；
+    `load()` 在清空状态前先查缓存，已看过的页面划回时不再出现加载占位。
+- **预取占满 Rust 并发槽位，前台页排在其后**：Swift 预取此前对整窗 URL 同时发起任务，
+  而 Rust FFI 全局并发默认 8，当前屏页面可能排在预取之后。
+  - Swift 预取并发限制为 2（`ImageClient.maxConcurrentReaderPrefetch`）。
+  - `ehpanda-ffi::image_config` 提高为全局 12、单主机 6，为前台/可见页保留余量。
+- 回归测试：`ImageClientTests` 新增
+  `readerImageAssetReusesDecodedCacheAcrossKeystampChange`——首次用 `keystamp=1` 的地址
+  加载后，把 stub 网络改成 500 并用 `keystamp=2` 的同一页再次取图，断言仍成功且不再
+  访问网络。
+- 验证运行：
+  - iOS Simulator 测试：run `50624143313`（`Verify image cache`，Xcode 27 / iPhone Air
+    模拟器，`ImageClientTests`）成功。
+  - 新 IPA 构建：run `50621584747` 成功（artifact `EhPanda-unsigned-ipa`）。
+- 仍待真机确认：首屏/首次加载耗时主要受网络与图片主机影响，本次修复保证“已加载页面
+  回滚不再重下/重解码”并避免预取抢占前台；真实网络速度仍需在同一台 iPhone 上安装新
+  IPA 后测量。
+
 ## 构建
 
 在 `lunklumm/EhPanda-rust-image` 的 Actions 运行 `Build unsigned IPA`，或在本机 macOS：
