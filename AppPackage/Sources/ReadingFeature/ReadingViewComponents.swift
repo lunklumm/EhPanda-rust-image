@@ -396,6 +396,32 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
     @Dependency(\.imageClient) private var imageClient
     @State private var loaded: LoadedReaderImage?
 
+    @MainActor
+    init(
+        url: URL?,
+        pageURL: URL?,
+        slot: PageSlot,
+        isActive: Bool,
+        @ContentBuilder placeholder: @escaping (Progress?) -> Placeholder,
+        onSucceeded: @escaping (PagePixelSize) -> Void,
+        onFailed: @escaping () -> Void
+    ) {
+        self.url = url
+        self.pageURL = pageURL
+        self.slot = slot
+        self.isActive = isActive
+        self.placeholder = placeholder
+        self.onSucceeded = onSucceeded
+        self.onFailed = onFailed
+        if let url,
+           let cached = ImageClient.cachedReaderImageAsset(for: url),
+           let image = loadedReaderImage(from: cached) {
+            _loaded = State(initialValue: image)
+        } else {
+            _loaded = State(initialValue: nil)
+        }
+    }
+
     var body: some View {
         // D-02 exception candidate: `.task(id:)` is used here for its *cancellation*, not merely to
         // start work. It ties the download to both the view's lifetime and the URL's identity, so a
@@ -438,22 +464,38 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
     }
 
     @MainActor private func load() async {
+        guard let url else {
+            loaded = nil
+            return
+        }
+        if let cached = ImageClient.cachedReaderImageAsset(for: url),
+           let image = loadedReaderImage(from: cached) {
+            loaded = image
+            guard !Task.isCancelled else { return }
+            onSucceeded(image.pixelSize)
+            return
+        }
         loaded = nil
-        guard let url else { return }
-            let asset = await imageClient.fetchReaderImageAsset(url: url, pageURL: pageURL)
+        let asset = await imageClient.fetchReaderImageAsset(url: url, pageURL: pageURL)
         // A cancelled `.task(id:)` (scrolled off screen, URL changed) surfaces as a
         // nil asset; it is not a load failure, so report neither success nor failure.
         guard !Task.isCancelled else { return }
         // An image without a pixel to draw is no page either.
-        guard let asset, let pixelSize = asset.image.pixelSize else {
+        guard let asset, let image = loadedReaderImage(from: asset) else {
             onFailed()
             return
         }
-        loaded = LoadedReaderImage(
-            representation: asset.isAnimated ? .animated(asset.data) : .still(asset.image), pixelSize: pixelSize
-        )
-        onSucceeded(pixelSize)
+        loaded = image
+        onSucceeded(image.pixelSize)
     }
+}
+
+private func loadedReaderImage(from asset: ImageClient.ImageAsset) -> LoadedReaderImage? {
+    guard let pixelSize = asset.image.pixelSize else { return nil }
+    return LoadedReaderImage(
+        representation: asset.isAnimated ? .animated(asset.data) : .still(asset.image),
+        pixelSize: pixelSize
+    )
 }
 
 /// A reader page's loaded image: its bytes, routed to the view that draws them, and its size in pixels.

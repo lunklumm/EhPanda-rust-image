@@ -212,4 +212,36 @@ struct ImageClientTests {
 
         #expect(asset == nil)
     }
+
+    @Test
+    @MainActor
+    func readerImageAssetReusesDecodedCacheAcrossKeystampChange() async throws {
+        let (cache, rootURL) = makeIsolatedDataCache()
+        defer { removeTemporaryItem(at: rootURL) }
+        let identifier = UUID().uuidString
+        let firstURL = try #require(URL(
+            string: "https://example.com/reader/\(identifier)/keystamp=1;fileindex=1;xres=0/page.png"
+        ))
+        let rotatedURL = try #require(URL(
+            string: "https://example.com/reader/\(identifier)/keystamp=2;fileindex=1;xres=0/page.png"
+        ))
+        let imageData = try makePNGData()
+        let (session, sessionID) = makeStubbedSession()
+        defer { SharedSessionStubURLProtocol.removeHandler(for: sessionID) }
+        SharedSessionStubURLProtocol.setHandler(for: sessionID) { _ in
+            (try makeHTTPResponse(url: firstURL, statusCode: 200), imageData)
+        }
+        let client = makeImageClient(dataCache: cache, urlSession: session)
+
+        let first = await client.fetchReaderImageAsset(url: firstURL)
+        #expect(first != nil)
+        SharedSessionStubURLProtocol.setHandler(for: sessionID) { _ in
+            (try makeHTTPResponse(url: rotatedURL, statusCode: 500), Data())
+        }
+        let second = await client.fetchReaderImageAsset(url: rotatedURL)
+
+        #expect(second != nil)
+        #expect(second?.data == imageData)
+        #expect(ImageClient.cachedReaderImageAsset(for: rotatedURL) != nil)
+    }
 }

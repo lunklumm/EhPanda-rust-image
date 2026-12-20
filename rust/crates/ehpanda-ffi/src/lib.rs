@@ -251,6 +251,10 @@ fn client_config() -> ClientConfig {
 fn image_config() -> ImageClientConfig {
     ImageClientConfig {
         user_agent: IOS_USER_AGENT.to_string(),
+        // Swift keeps at most two prefetch transfers in flight; the rest of the
+        // budget is left for the pages the reader is showing right now.
+        max_concurrent_requests: 12,
+        max_concurrent_per_host: 6,
         ..ImageClientConfig::default()
     }
 }

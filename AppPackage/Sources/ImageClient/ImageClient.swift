@@ -4,6 +4,7 @@ public import AppTools
 import ComposableArchitecture
 public import Dependencies
 import EhPandaCore
+import Foundation
 import ImageIO
 public import Photos
 public import SwiftUI
@@ -39,19 +40,7 @@ extension ImageClient {
                     // Claiming the cache keys once turns those calls into one transfer; a later
                     // prefetch after completion is a cache hit instead of another download.
                     let claimed = await ReaderImagePrefetchCoordinator.shared.claim(urls)
-                    await withTaskGroup(of: Void.self) { group in
-                        for entry in claimed {
-                            group.addTask {
-                                do {
-                                    _ = try await ImageClient.readerImageData(
-                                        url: entry.url, dataCache: dataCache, urlSession: .shared
-                                    )
-                                } catch {
-                                    // Prefetch failures are intentionally ignored: the foreground load retries.
-                                }
-                            }
-                        }
-                    }
+                    await Self.prefetchReaderImages(claimed.map(\.url), dataCache: dataCache)
                     await ReaderImagePrefetchCoordinator.shared.release(claimed.map(\.key))
                 }
             },
@@ -94,13 +83,19 @@ extension ImageClient {
         pageURL: URL? = nil,
         onProgress: (@MainActor @Sendable (Double) -> Void)? = nil
     ) async -> ImageAsset? {
+        if let cached = await Self.cachedReaderImageAsset(for: url) {
+            return cached
+        }
         do {
             let data = try await Self.readerImageData(
                 url: url, dataCache: dataCache, urlSession: urlSession,
                 pageURL: pageURL, onProgress: onProgress
             )
-            guard let image = data.decodedImage else { return nil }
-            return .init(image: image, data: data)
+            guard let decoded = data.decodedImage else { return nil }
+            let image = data.isAnimatedImageData ? decoded : (decoded.preparingForDisplay() ?? decoded)
+            let asset = ImageAsset(image: image, data: data)
+            await Self.rememberReaderImageAsset(asset, for: url)
+            return asset
         } catch {
             // This optional reader API intentionally maps fetch or decode failure to no image asset.
             return nil
@@ -196,6 +191,84 @@ extension ImageClient {
     private static func isDecodableImageData(_ data: Data) -> Bool {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
         return CGImageSourceGetCount(source) > 0
+    }
+}
+
+extension ImageClient {
+    /// Maximum reader-prefetch transfers in flight. This leaves most Rust image
+    /// client slots for the pages the reader is currently showing, so a visible
+    /// page never queues behind the whole prefetch window.
+    private static let maxConcurrentReaderPrefetch = 2
+
+    private static func prefetchReaderImages(_ urls: [URL], dataCache: DataCache) async {
+        await withTaskGroup(of: Void.self) { group in
+            var iterator = urls.makeIterator()
+            for _ in 0..<maxConcurrentReaderPrefetch {
+                guard let url = iterator.next() else { break }
+                group.addTask { await Self.loadPrefetchedImage(url, dataCache: dataCache) }
+            }
+            while await group.next() != nil {
+                guard let url = iterator.next() else { continue }
+                group.addTask { await Self.loadPrefetchedImage(url, dataCache: dataCache) }
+            }
+        }
+    }
+
+    private static func loadPrefetchedImage(_ url: URL, dataCache: DataCache) async {
+        do {
+            _ = try await readerImageData(url: url, dataCache: dataCache, urlSession: .shared)
+        } catch {
+            // Prefetch failures are intentionally ignored: the foreground load retries.
+        }
+    }
+
+    /// Returns the decoded reader image retained for this app session. The
+    /// SwiftUI reader page cell is recreated when it is recycled, so without
+    /// this it would re-read and re-decode a page that had already been shown.
+    @MainActor
+    public static func cachedReaderImageAsset(for url: URL) -> ImageAsset? {
+        ReaderImageAssetMemoryCache.shared.value(for: url)
+    }
+
+    @MainActor
+    private static func rememberReaderImageAsset(_ asset: ImageAsset, for url: URL) {
+        ReaderImageAssetMemoryCache.shared.store(asset, for: url)
+    }
+}
+
+private final class ReaderImageAssetBox: NSObject {
+    let asset: ImageClient.ImageAsset
+
+    init(_ asset: ImageClient.ImageAsset) {
+        self.asset = asset
+    }
+}
+
+@MainActor
+private final class ReaderImageAssetMemoryCache {
+    static let shared = ReaderImageAssetMemoryCache()
+
+    private let cache = NSCache<NSString, ReaderImageAssetBox>()
+
+    private init() {
+        cache.totalCostLimit = Int(ProcessInfo.processInfo.physicalMemory / 8)
+        cache.countLimit = 80
+    }
+
+    func value(for url: URL) -> ImageClient.ImageAsset? {
+        cache.object(forKey: key(for: url) as NSString)?.asset
+    }
+
+    func store(_ asset: ImageClient.ImageAsset, for url: URL) {
+        cache.setObject(
+            ReaderImageAssetBox(asset),
+            forKey: key(for: url) as NSString,
+            cost: max(asset.data.count, 1)
+        )
+    }
+
+    private func key(for url: URL) -> String {
+        url.imageCacheKeys.first ?? url.absoluteString
     }
 }
 

@@ -1,0 +1,53 @@
+name: Verify image cache
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build Rust image pipeline XCFramework
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash Scripts/build-rust-core-ios.sh
+
+      - name: Install iOS 27 Platform
+        uses: nick-fields/retry@v4
+        with:
+          retry_on: error
+          max_attempts: 10
+          timeout_minutes: 999
+          command: xcodebuild -downloadPlatform iOS
+
+      - name: Run ImageClientTests on iOS Simulator
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -scheme EhPanda \
+            -testPlan FeatureTests \
+            -destination 'platform=iOS Simulator,name=iPhone Air,OS=27.0' \
+            -only-testing:ImageClientTests \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -resultBundlePath "$RUNNER_TEMP/ImageClientTests.xcresult"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-cache-test-results
+          path: ${{ runner.temp }}/ImageClientTests.xcresult
+          if-no-files-found: ignore
