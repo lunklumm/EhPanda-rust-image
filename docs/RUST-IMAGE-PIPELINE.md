@@ -45,8 +45,8 @@
   `.task(id:)` 重新执行时先执行 `loaded = nil`，即使 Swift `DataCache` 命中也要重新读盘、
   重新解码，大图会有明显占位/重载感。
   - 新增 `ReaderImageAssetMemoryCache`（`Mutex` 保护、`Sendable`），按稳定图片键保存
-    `ImageAsset`（同时覆盖 keystamp 变化）；按解码位图与原始数据计费，上限
-    `min(物理内存/12, 384MB)` 且最多 40 张。
+    `ImageAsset`（同时覆盖 keystamp 变化）；不设张数或固定内存上限，已加载页面在本次
+    会话中持续保留，只在系统发出内存警告时整体清空。
   - `fetchReaderImageAsset` 先命中会话内存缓存，未命中时才走 DataCache/Rust；成功后在
     返回前缓存。静态图片额外执行 `UIImage.preparingForDisplay()`，在后台线程完成解码准备。
   - `ByteRoutedReaderImage` 初始化时若内存缓存已有该页则直接以已解码图片起步；
@@ -58,7 +58,8 @@
 - 回归测试：`ImageClientTests` 新增
   `readerImageAssetReusesDecodedCacheAcrossKeystampChange`——首次用 `keystamp=1` 的地址
   加载后，把 stub 网络改成 500 并用 `keystamp=2` 的同一页再次取图，断言仍成功且不再
-  访问网络。
+  访问网络；另新增 `readerImageCacheRetainsPagesWithoutFixedLimit`，连续加载 45 页后
+  断言第一页仍在内存缓存中。
 - 验证运行：
   - iOS Simulator 测试：run `50624143313`（`Verify image cache`，Xcode 27 / iPhone Air
     模拟器，`ImageClientTests`）成功。

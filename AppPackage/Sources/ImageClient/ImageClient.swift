@@ -9,6 +9,7 @@ import ImageIO
 public import Photos
 public import SwiftUI
 import Synchronization
+import UIKit
 
 public struct ImageClient: Sendable {
     public struct ImageAsset: Sendable {
@@ -236,72 +237,51 @@ extension ImageClient {
 }
 
 private final class ReaderImageAssetMemoryCache: Sendable {
-    private struct Entry: Sendable {
-        let asset: ImageClient.ImageAsset
-        let cost: Int
-    }
-
     private struct State: Sendable {
-        var entries: [String: Entry] = [:]
-        var order: [String] = []
-        var totalCost = 0
+        var entries: [String: ImageClient.ImageAsset] = [:]
     }
 
     static let shared = ReaderImageAssetMemoryCache()
 
     private let state = Mutex(State())
-    private let costLimit = Int(min(ProcessInfo.processInfo.physicalMemory / 12, 384 * 1024 * 1024))
-    private let countLimit = 40
+
+    private init() {
+        Task { @MainActor in
+            _ = ReaderImageCacheMemoryWarningObserver.shared
+        }
+    }
 
     func value(for url: URL) -> ImageClient.ImageAsset? {
-        state.withLock { state in
-            let key = key(for: url)
-            guard let entry = state.entries[key] else { return nil }
-            moveToMostRecent(key, in: &state)
-            return entry.asset
-        }
+        state.withLock { $0.entries[key(for: url)] }
     }
 
     func store(_ asset: ImageClient.ImageAsset, for url: URL) {
-        state.withLock { state in
-            let key = key(for: url)
-            if let previous = state.entries.removeValue(forKey: key) {
-                state.totalCost -= previous.cost
-                state.order.removeAll { $0 == key }
-            }
-            let entry = Entry(asset: asset, cost: cost(of: asset))
-            state.entries[key] = entry
-            state.order.append(key)
-            state.totalCost += entry.cost
-            trimToLimits(&state)
-        }
+        state.withLock { $0.entries[key(for: url)] = asset }
     }
 
-    private func moveToMostRecent(_ key: String, in state: inout State) {
-        guard let index = state.order.firstIndex(of: key) else { return }
-        _ = state.order.remove(at: index)
-        state.order.append(key)
-    }
-
-    private func trimToLimits(_ state: inout State) {
-        while state.totalCost > costLimit || state.order.count > countLimit {
-            guard !state.order.isEmpty else { return }
-            let key = state.order.removeFirst()
-            if let entry = state.entries.removeValue(forKey: key) {
-                state.totalCost -= entry.cost
-            }
-        }
-    }
-
-    private func cost(of asset: ImageClient.ImageAsset) -> Int {
-        let width = asset.image.size.width * asset.image.scale
-        let height = asset.image.size.height * asset.image.scale
-        let bitmapBytes = Int(max(width * height, 1)) * 4
-        return max(bitmapBytes + asset.data.count, 1)
+    func removeAll() {
+        state.withLock { $0.entries.removeAll() }
     }
 
     private func key(for url: URL) -> String {
         url.imageCacheKeys.first ?? url.absoluteString
+    }
+}
+
+@MainActor
+private final class ReaderImageCacheMemoryWarningObserver {
+    static let shared = ReaderImageCacheMemoryWarningObserver()
+
+    private let token: any NSObjectProtocol
+
+    private init() {
+        token = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ReaderImageAssetMemoryCache.shared.removeAll()
+        }
     }
 }
 

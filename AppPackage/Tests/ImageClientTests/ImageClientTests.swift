@@ -243,4 +243,31 @@ struct ImageClientTests {
         #expect(second?.data == imageData)
         #expect(ImageClient.cachedReaderImageAsset(for: rotatedURL) != nil)
     }
+
+    @Test
+    func readerImageCacheRetainsPagesWithoutFixedLimit() async throws {
+        let (cache, rootURL) = makeIsolatedDataCache()
+        defer { removeTemporaryItem(at: rootURL) }
+        let identifier = UUID().uuidString
+        let responseURL = try #require(URL(string: "https://example.com/"))
+        let imageData = try makePNGData()
+        let (session, sessionID) = makeStubbedSession()
+        defer { SharedSessionStubURLProtocol.removeHandler(for: sessionID) }
+        SharedSessionStubURLProtocol.setHandler(for: sessionID) { _ in
+            (try makeHTTPResponse(url: responseURL, statusCode: 200), imageData)
+        }
+        let client = makeImageClient(dataCache: cache, urlSession: session)
+        var urls: [URL] = []
+
+        for index in 0..<45 {
+            let url = try #require(URL(
+                string: "https://example.com/reader/\(identifier)/page-\(index).png"
+            ))
+            urls.append(url)
+            let asset = await client.fetchReaderImageAsset(url: url)
+            #expect(asset != nil)
+        }
+
+        #expect(ImageClient.cachedReaderImageAsset(for: urls[0]) != nil)
+    }
 }
